@@ -396,8 +396,6 @@ html, body {
   overflow-x: auto;
   padding: var(--spacing-nu-15) var(--spacing-nu-2);
   margin: var(--spacing-nu-2) 0;
-  background-color: var(--nu-bg-cell);
-  border-left: var(--nu-stroke-hairline) solid var(--nu-accent-primary);
 }
 
 /* Pygments DeduKt Tokens — Light & Dark Polarity */

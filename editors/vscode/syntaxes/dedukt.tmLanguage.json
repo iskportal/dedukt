@@ -1,0 +1,185 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "DeduKt",
+  "scopeName": "source.dedukt",
+  "fileTypes": ["dk"],
+  "patterns": [
+    { "include": "#code-context" },
+    { "include": "#ignored-prose" }
+  ],
+  "repository": {
+    "code-context": {
+      "name": "meta.context.dedukt",
+      "begin": "^(?:(local\\s+)?([A-Za-z_][A-Za-z0-9_]*(?:\\.[A-Za-z_][A-Za-z0-9_]*)*)\\s*(:=)\\s*)?(\\{)",
+      "beginCaptures": {
+        "1": { "name": "keyword.modifier.dedukt" },
+        "2": { "name": "entity.name.namespace.dedukt" },
+        "3": { "name": "keyword.operator.definition.dedukt" },
+        "4": { "name": "punctuation.section.context.begin.dedukt" }
+      },
+      "end": "^(\\})",
+      "endCaptures": {
+        "1": { "name": "punctuation.section.context.end.dedukt" }
+      },
+      "patterns": [
+        { "include": "#code-elements" }
+      ]
+    },
+    "ignored-prose": {
+      "name": "comment.block.documentation.prose.dedukt",
+      "match": "^.+$"
+    },
+    "nested-brace-block": {
+      "name": "meta.block.dedukt",
+      "begin": "\\{",
+      "beginCaptures": {
+        "0": { "name": "punctuation.section.block.begin.dedukt" }
+      },
+      "end": "\\}",
+      "endCaptures": {
+        "0": { "name": "punctuation.section.block.end.dedukt" }
+      },
+      "patterns": [
+        { "include": "#code-elements" }
+      ]
+    },
+    "code-elements": [
+      { "include": "#comments" },
+      { "include": "#strings" },
+      { "include": "#chars" },
+      { "include": "#braced-scripts" },
+      { "include": "#nested-brace-block" },
+      { "include": "#annotations" },
+      { "include": "#numbers" },
+      { "include": "#keywords" },
+      { "include": "#builtin-types" },
+      { "include": "#macro-symbols" },
+      { "include": "#circumfix" },
+      { "include": "#backtick" },
+      { "include": "#operators" }
+    ],
+    "comments": {
+      "patterns": [
+        {
+          "name": "comment.line.double-slash.dedukt",
+          "match": "//.*$"
+        },
+        { "include": "#block-comment" }
+      ]
+    },
+    "block-comment": {
+      "name": "comment.block.dedukt",
+      "begin": "/\\*",
+      "end": "\\*/",
+      "patterns": [
+        { "include": "#block-comment" }
+      ]
+    },
+    "strings": {
+      "patterns": [
+        {
+          "name": "string.quoted.triple.dedukt",
+          "begin": "\"\"\"",
+          "end": "\"\"\"",
+          "patterns": [
+            { "include": "#escape-sequences" }
+          ]
+        },
+        {
+          "name": "string.quoted.double.dedukt",
+          "begin": "\"",
+          "end": "\"",
+          "patterns": [
+            { "include": "#escape-sequences" }
+          ]
+        }
+      ]
+    },
+    "chars": {
+      "name": "string.quoted.single.char.dedukt",
+      "match": "'(?:\\\\(?:u\\{[0-9A-Fa-f]{1,6}\\}|[nrt0\\\\'\"])|[^'\\\\\\r\\n])'"
+    },
+    "escape-sequences": {
+      "name": "constant.character.escape.dedukt",
+      "match": "\\\\(?:u\\{[0-9A-Fa-f]{1,6}\\}|[nrt0\\\\'\"])"
+    },
+    "annotations": {
+      "name": "storage.modifier.annotation.dedukt",
+      "match": "@(?:pure|total|eff|[A-Za-z_][A-Za-z0-9_]*)"
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "name": "constant.numeric.hex.dedukt",
+          "match": "\\b0[xX][0-9A-Fa-f](?:_?[0-9A-Fa-f])*(?:[uU](?:32|64)?|[iI](?:32|64))?\\b"
+        },
+        {
+          "name": "constant.numeric.octal.dedukt",
+          "match": "\\b0[oO][0-7](?:_?[0-7])*(?:[uU](?:32|64)?|[iI](?:32|64))?\\b"
+        },
+        {
+          "name": "constant.numeric.binary.dedukt",
+          "match": "\\b0[bB][01](?:_?[01])*(?:[uU](?:32|64)?|[iI](?:32|64))?\\b"
+        },
+        {
+          "name": "constant.numeric.float.dedukt",
+          "match": "\\b[0-9](?:_?[0-9])*(?:\\.[0-9](?:_?[0-9])*(?:[eE][+-]?[0-9](?:_?[0-9])*)?(?:f32|f64|[fF])?|[eE][+-]?[0-9](?:_?[0-9])*(?:f32|f64|[fF])?|(?:f32|f64|[fF]))\\b"
+        },
+        {
+          "name": "constant.numeric.integer.dedukt",
+          "match": "\\b[0-9](?:_?[0-9])*(?:[uU](?:32|64)?|[iI](?:32|64))?\\b"
+        }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "name": "constant.language.boolean.dedukt",
+          "match": "\\b(?:true|false)\\b"
+        },
+        {
+          "name": "keyword.control.dedukt",
+          "match": "\\b(?:return|if|else|when|while|for|in|is|break|continue|try|catch|finally|throw|do)\\b"
+        },
+        {
+          "name": "keyword.declaration.dedukt",
+          "match": "\\b(?:package|using|local|lazy|mut|sealed|enum|out|forall|exists|axiom|quote|splice|notation)\\b"
+        }
+      ]
+    },
+    "builtin-types": {
+      "name": "support.type.builtin.dedukt",
+      "match": "\\b(?:Any|Nothing|Unit|Bool|Char|String|Nat|Int|Int32|Int64|UInt32|UInt64|Rational|Real|Float32|Float64|Tuple|List|Option|Result|Throwable|Prop|Type|Level|Expr|Task|TaskScope|Atomic|Mutex|Channel|CancellationError|ScopeClosedError|LockError|ChannelClosedError|RuntimeError|Sendable|Sync|EqDec|Liftable)\\b"
+    },
+    "macro-symbols": {
+      "name": "entity.name.function.macro.dedukt",
+      "match": "\\\\[A-Za-z_][A-Za-z0-9_]*"
+    },
+    "braced-scripts": {
+      "name": "meta.script.braced.dedukt",
+      "begin": "[_^]\\{",
+      "beginCaptures": {
+        "0": { "name": "keyword.operator.script.begin.dedukt" }
+      },
+      "end": "\\}",
+      "endCaptures": {
+        "0": { "name": "keyword.operator.script.end.dedukt" }
+      },
+      "patterns": [
+        { "include": "#code-elements" }
+      ]
+    },
+    "circumfix": {
+      "name": "punctuation.definition.circumfix.dedukt",
+      "match": "[‖⟨⟩|]"
+    },
+    "backtick": {
+      "name": "keyword.operator.sequential.backtick.dedukt",
+      "match": "`"
+    },
+    "operators": {
+      "name": "keyword.operator.dedukt",
+      "match": "(?::=|<-|->|::|<:|:>|\\?\\?|<=|>=|!=|==|&&|\\|\\||[+\\-*/%!$#^=<>∂∇∑∏∫√∞≈≠≤≥±×÷∘⊗⊕∈∉⊂⊆∪∩∀∃⇒⇔¬∧∨→←↦λ])"
+    }
+  }
+}

@@ -1,0 +1,15 @@
+{% extends "layout.html" %}
+{% set title = 'Search' %}
+{% block extrahead %}
+  <script src="{{ pathto('_static/searchtools.js', 1) }}"></script>
+  <script src="{{ pathto('_static/language_data.js', 1) }}"></script>
+  <script src="{{ pathto('searchindex.js', 1) }}" defer></script>
+{% endblock %}
+{% block body %}
+  <h1>Search Documentation</h1>
+  <form action="" method="get" class="nu-docs-searchpage-form">
+    <input type="text" name="q" value="" placeholder="Search tutorials, reference, specification rules, diagnostics..." class="nu-docs-searchpage-input nu-focusable" />
+    <button type="submit" class="nu-docs-searchpage-btn nu-micro nu-focusable">SEARCH</button>
+  </form>
+  <div id="search-results"></div>
+{% endblock %}

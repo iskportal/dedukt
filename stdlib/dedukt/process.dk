@@ -1,0 +1,13 @@
+DeduKt System Library — dedukt.process (First-Class Process Spawn, Wait, Poll & Signals)
+
+{
+  package dedukt.process;
+
+  procSpawn : (cmd : String, argv : List<String>, workDir : String) -> Int := { procSpawn{cmd, argv, workDir}; };
+  procWait : (pid : Int) -> Int := { procWait{pid}; };
+  procPoll : (pid : Int) -> Int := { procPoll{pid}; };
+  procKill : (pid : Int, sig : Int) -> Bool := { procKill{pid, sig}; };
+  execStatus : (cmd : String, argv : List<String>) -> Int := { sysExecStatus{cmd, argv}; };
+  execStdout : (cmd : String, argv : List<String>) -> String := { sysExecStdout{cmd, argv}; };
+  execPipe : (cmd : String, argv : List<String>, stdinData : String) -> String := { execPipe{cmd, argv, stdinData}; };
+}

@@ -1,0 +1,244 @@
+DeduKt Self-Hosted Package Manager (`selfhost.pkg`)
+
+{
+  package selfhost.pkg;
+
+  using dedukt.sys;
+  using dedukt.io;
+
+  pkgUnquote : (s : String) -> String := {
+    t := strTrim{s};
+    n := strLen{t};
+    if (n >= 2 && strCharAt{t, 0} == "\"" && strCharAt{t, n - 1} == "\"") {
+      return strSlice{t, 1, n - 1};
+    };
+    return t;
+  };
+
+  pkgIsReserved : (name : String) -> Bool := {
+    name == "dedukt" || strStartsWith{name, "dedukt."};
+  };
+
+  // Initialize a declarative `dedukt.deps` manifest in `projDir`
+  pkgInit : (projDir : String, pkgName : String) -> String := {
+    if (strLen{pkgName} > 0 && pkgIsReserved{pkgName}) {
+      return strConcat{"E8001: reserved namespace '", strConcat{pkgName, "'"}};
+    };
+    depsPath := pathJoin{projDir, "dedukt.deps"};
+    if (fileExists{depsPath}) {
+      return strConcat{"pkg init: already exists ", depsPath};
+    };
+    mut body := "format = 1\ndedukt = \">= 0.9.5\"\n";
+    if (strLen{pkgName} > 0) {
+      body <- strConcat{body, strConcat{"package = \"", strConcat{pkgName, "\"\n"}}};
+    };
+    writeFile{depsPath, body};
+    return strConcat{"pkg init: created ", depsPath};
+  };
+
+  // Add or update a dependency entry in `[deps]` of `dedukt.deps`
+  pkgAdd : (projDir : String, alias : String, locator : String) -> String := {
+    if (pkgIsReserved{alias}) {
+      return strConcat{"E8001: dependency alias '", strConcat{alias, "' cannot shadow dedukt.*"}};
+    };
+    depsPath := pathJoin{projDir, "dedukt.deps"};
+    mut raw := "format = 1\ndedukt = \">= 0.9.5\"\n";
+    if (fileExists{depsPath}) {
+      raw <- readFile{depsPath};
+    };
+    lines := strSplit{raw, "\n"};
+    mut outLines := listEmptyStr{};
+    mut inDeps : Bool := false;
+    mut sawDepsHeader : Bool := false;
+    mut replaced : Bool := false;
+    mut i : Int := 0;
+    while (i < listLen{lines}) {
+      line := listGet{lines, i};
+      trimmed := strTrim{line};
+      if (trimmed == "[deps]") {
+        inDeps <- true;
+        sawDepsHeader <- true;
+        outLines <- listPush{outLines, line};
+      } else if (strStartsWith{trimmed, "["}) {
+        if (inDeps && !replaced) {
+          outLines <- listPush{outLines, strConcat{alias, strConcat{" = \"", strConcat{locator, "\""}}}};
+          replaced <- true;
+        };
+        inDeps <- false;
+        outLines <- listPush{outLines, line};
+      } else if (inDeps && strIndexOf{trimmed, "="} > 0) {
+        eq := strIndexOf{trimmed, "="};
+        k := pkgUnquote{strSlice{trimmed, 0, eq}};
+        if (k == alias) {
+          outLines <- listPush{outLines, strConcat{alias, strConcat{" = \"", strConcat{locator, "\""}}}};
+          replaced <- true;
+        } else {
+          outLines <- listPush{outLines, line};
+        };
+      } else if (strLen{trimmed} > 0 || i + 1 < listLen{lines}) {
+        outLines <- listPush{outLines, line};
+      };
+      i <- i + 1;
+    };
+    if (!sawDepsHeader) {
+      outLines <- listPush{outLines, ""};
+      outLines <- listPush{outLines, "[deps]"};
+    };
+    if (!replaced) {
+      outLines <- listPush{outLines, strConcat{alias, strConcat{" = \"", strConcat{locator, "\""}}}};
+    };
+    writeFile{depsPath, strConcat{strJoin{outLines, "\n"}, "\n"}};
+    return strConcat{"pkg add: ", strConcat{alias, strConcat{" = ", locator}}};
+  };
+
+  // Remove a dependency alias from `[deps]` of `dedukt.deps`
+  pkgRemove : (projDir : String, alias : String) -> String := {
+    depsPath := pathJoin{projDir, "dedukt.deps"};
+    if (!fileExists{depsPath}) {
+      return strConcat{"E8005: no dedukt.deps in ", projDir};
+    };
+    raw := readFile{depsPath};
+    lines := strSplit{raw, "\n"};
+    mut outLines := listEmptyStr{};
+    mut inDeps : Bool := false;
+    mut removed : Bool := false;
+    mut i : Int := 0;
+    while (i < listLen{lines}) {
+      line := listGet{lines, i};
+      trimmed := strTrim{line};
+      if (trimmed == "[deps]") {
+        inDeps <- true;
+        outLines <- listPush{outLines, line};
+      } else if (strStartsWith{trimmed, "["}) {
+        inDeps <- false;
+        outLines <- listPush{outLines, line};
+      } else if (inDeps && strIndexOf{trimmed, "="} > 0) {
+        eq := strIndexOf{trimmed, "="};
+        k := pkgUnquote{strSlice{trimmed, 0, eq}};
+        if (k == alias) {
+          removed <- true;
+        } else {
+          outLines <- listPush{outLines, line};
+        };
+      } else if (strLen{trimmed} > 0 || i + 1 < listLen{lines}) {
+        outLines <- listPush{outLines, line};
+      };
+      i <- i + 1;
+    };
+    writeFile{depsPath, strConcat{strJoin{outLines, "\n"}, "\n"}};
+    if (removed) {
+      return strConcat{"pkg remove: removed ", alias};
+    };
+    return strConcat{"pkg remove: not found ", alias};
+  };
+
+  // List all declared dependencies in `dedukt.deps`
+  pkgList : (projDir : String) -> String := {
+    depsPath := pathJoin{projDir, "dedukt.deps"};
+    if (!fileExists{depsPath}) {
+      return "(no dedukt.deps)";
+    };
+    raw := readFile{depsPath};
+    lines := strSplit{raw, "\n"};
+    mut inDeps : Bool := false;
+    mut outLines := listEmptyStr{};
+    mut i : Int := 0;
+    while (i < listLen{lines}) {
+      trimmed := strTrim{listGet{lines, i}};
+      if (trimmed == "[deps]") {
+        inDeps <- true;
+      } else if (strStartsWith{trimmed, "["}) {
+        inDeps <- false;
+      } else if (inDeps && strIndexOf{trimmed, "="} > 0) {
+        eq := strIndexOf{trimmed, "="};
+        k := pkgUnquote{strSlice{trimmed, 0, eq}};
+        v := pkgUnquote{strSlice{trimmed, eq + 1, strLen{trimmed}}};
+        outLines <- listPush{outLines, strConcat{k, strConcat{" -> ", v}}};
+      };
+      i <- i + 1;
+    };
+    if (listLen{outLines} == 0) {
+      return "(no dependencies)";
+    };
+    return strJoin{outLines, "\n"};
+  };
+
+  // Verify `dedukt.deps` namespace rules & local `path:` dependency existence
+  pkgVerify : (projDir : String) -> String := {
+    depsPath := pathJoin{projDir, "dedukt.deps"};
+    if (!fileExists{depsPath}) {
+      return strConcat{"E8005: no dedukt.deps in ", projDir};
+    };
+    raw := readFile{depsPath};
+    lines := strSplit{raw, "\n"};
+    mut inDeps : Bool := false;
+    mut depCount : Int := 0;
+    mut i : Int := 0;
+    while (i < listLen{lines}) {
+      trimmed := strTrim{listGet{lines, i}};
+      if (trimmed == "[deps]") {
+        inDeps <- true;
+      } else if (strStartsWith{trimmed, "["}) {
+        inDeps <- false;
+      } else if (strIndexOf{trimmed, "="} > 0) {
+        eq := strIndexOf{trimmed, "="};
+        k := pkgUnquote{strSlice{trimmed, 0, eq}};
+        v := pkgUnquote{strSlice{trimmed, eq + 1, strLen{trimmed}}};
+        if (!inDeps && k == "package" && pkgIsReserved{v}) {
+          return strConcat{"E8001: reserved package name '", strConcat{v, "'"}};
+        };
+        if (inDeps) {
+          if (pkgIsReserved{k}) {
+            return strConcat{"E8001: reserved dependency alias '", strConcat{k, "'"}};
+          };
+          if (strStartsWith{v, "path:"}) {
+            relDir := strSlice{v, 5, strLen{v}};
+            absDir := pathJoin{projDir, relDir};
+            if (!fileExists{absDir}) {
+              return strConcat{"E8005: missing path dependency ", absDir};
+            };
+          };
+          depCount <- depCount + 1;
+        };
+      };
+      i <- i + 1;
+    };
+    return strConcat{"pkg verify: ok (", strConcat{intToStr{depCount}, " dep(s))"}};
+  };
+
+  // Resolve a `using <modName>;` against `path:` dependencies in `<projDir>/dedukt.deps`
+  pkgResolvePathDep : (projDir : String, modName : String) -> String := {
+    depsPath := pathJoin{projDir, "dedukt.deps"};
+    if (!fileExists{depsPath}) { return ""; };
+    raw := readFile{depsPath};
+    lines := strSplit{raw, "\n"};
+    mut inDeps : Bool := false;
+    mut i : Int := 0;
+    while (i < listLen{lines}) {
+      trimmed := strTrim{listGet{lines, i}};
+      if (trimmed == "[deps]") {
+        inDeps <- true;
+      } else if (strStartsWith{trimmed, "["}) {
+        inDeps <- false;
+      } else if (inDeps && strIndexOf{trimmed, "="} > 0) {
+        eq := strIndexOf{trimmed, "="};
+        alias := pkgUnquote{strSlice{trimmed, 0, eq}};
+        loc := pkgUnquote{strSlice{trimmed, eq + 1, strLen{trimmed}}};
+        if (strStartsWith{loc, "path:"}) {
+          depDir := pathJoin{projDir, strSlice{loc, 5, strLen{loc}}};
+          prefix := strConcat{alias, "."};
+          if (strStartsWith{modName, prefix}) {
+            sub := strSlice{modName, strLen{prefix}, strLen{modName}};
+            cand := pathJoin{depDir, strConcat{strReplace{sub, ".", "/"}, ".dk"}};
+            if (fileExists{cand}) { return cand; };
+          } else if (modName == alias) {
+            cand := pathJoin{depDir, "main.dk"};
+            if (fileExists{cand}) { return cand; };
+          };
+        };
+      };
+      i <- i + 1;
+    };
+    return "";
+  };
+}

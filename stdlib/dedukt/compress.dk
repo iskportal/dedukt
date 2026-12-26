@@ -1,0 +1,12 @@
+DeduKt Extended Library — dedukt.compress (IEEE CRC-32, RLE & Runtime zlib)
+
+{
+  package dedukt.compress;
+
+  crc32 : (data : String) -> Int := { crc32{data}; };
+  rleCompress : (data : String) -> String := { rleCompress{data}; };
+  rleDecompress : (data : String) -> String := { rleDecompress{data}; };
+  zlibAvailable : () -> Bool := { zlibAvailable{}; };
+  zlibCompress : (data : String) -> String := { zlibCompress{data}; };
+  zlibDecompress : (hexData : String, maxOut : Int) -> String := { zlibDecompress{hexData, maxOut}; };
+}

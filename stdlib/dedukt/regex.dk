@@ -1,0 +1,9 @@
+DeduKt Core Library — dedukt.regex (POSIX Extended Regular Expressions)
+
+{
+  package dedukt.regex;
+
+  regexMatch : (pattern : String, text : String) -> Bool := { regexMatch{pattern, text}; };
+  regexFind : (pattern : String, text : String) -> String := { regexFind{pattern, text}; };
+  regexReplace : (pattern : String, text : String, repl : String) -> String := { regexReplace{pattern, text, repl}; };
+}

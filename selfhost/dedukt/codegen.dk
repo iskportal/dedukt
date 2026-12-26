@@ -1,0 +1,2186 @@
+DeduKt Self-Hosted Compiler — Recursive-Descent Parser & C11 Code Generator (`selfhost.codegen`)
+
+{
+  package selfhost.codegen;
+
+  ParseRes := {
+    code : String;
+    pos : Int;
+    ty : String;
+    lifted : String;
+    nextId : Int;
+  };
+
+  CgTypeRes := {
+    tag : String;
+    pos : Int;
+  };
+
+  tokAt : (toks : List<String>, pos : Int) -> String := {
+    if (pos < listLen{toks}) {
+      return listGet{toks, pos};
+    };
+    return "EOF:";
+  };
+
+  tokKind : (tok : String) -> String := {
+    idx := strIndexOf{tok, ":"};
+    if (idx < 0) { return tok; };
+    return strSlice{tok, 0, idx};
+  };
+
+  tokVal : (tok : String) -> String := {
+    idx := strIndexOf{tok, ":"};
+    if (idx < 0) { return ""; };
+    return strSlice{tok, idx + 1, strLen{tok}};
+  };
+
+  // Lookup variable, function, context, or sum entry in `";name=VAL;..."`
+  lookupSymRaw : (syms : String, name : String) -> String := {
+    key := strConcat{";", strConcat{name, "="}};
+    idx := strIndexOf{syms, key};
+    if (idx < 0) { return ""; };
+    start := idx + strLen{key};
+    rest := strSlice{syms, start, strLen{syms}};
+    semi := strIndexOf{rest, ";"};
+    if (semi < 0) { return rest; };
+    return strSlice{rest, 0, semi};
+  };
+
+  lookupSym : (syms : String, name : String) -> String := {
+    r := lookupSymRaw{syms, name};
+    if (strLen{r} == 0) { return "I64"; };
+    return r;
+  };
+
+  // Prepend so inner/newer bindings shadow outer bindings
+  addSym : (syms : String, name : String, tag : String) -> String := {
+    strConcat{";", strConcat{name, strConcat{"=", strConcat{tag, syms}}}};
+  };
+
+  splitCsv : (csv : String) -> List<String> := {
+    mut acc := listEmptyStr{};
+    if (strLen{csv} == 0) { return acc; };
+    mut start : Int := 0;
+    n := strLen{csv};
+    mut i : Int := 0;
+    while (i <= n) {
+      if (i == n || strCharAt{csv, i} == ",") {
+        acc <- listPush{acc, strSlice{csv, start, i}};
+        start <- i + 1;
+      };
+      i <- i + 1;
+    };
+    return acc;
+  };
+
+  cgIsLambdaAt : (toks : List<String>, pos : Int) -> Bool := {
+    if (tokAt{toks, pos} != "OP:(") { return false; };
+    mut q : Int := pos + 1;
+    mut depth : Int := 1;
+    while (depth > 0 && tokAt{toks, q} != "EOF:") {
+      tk := tokAt{toks, q};
+      if (tk == "OP:(") { depth <- depth + 1; }
+      else if (tk == "OP:)") { depth <- depth - 1; };
+      q <- q + 1;
+    };
+    return tokAt{toks, q} == "OP:->";
+  };
+
+  fnParamsCsv : (fnTag : String) -> String := {
+    arrow := strIndexOf{fnTag, "->"};
+    if (arrow < 3) { return ""; };
+    return strSlice{fnTag, 3, arrow};
+  };
+
+  fnRetTag : (fnTag : String) -> String := {
+    arrow := strIndexOf{fnTag, "->"};
+    if (arrow < 0) { return "I64"; };
+    return strSlice{fnTag, arrow + 2, strLen{fnTag}};
+  };
+
+  parseTypeSpec : (toks : List<String>, pos : Int, syms : String) -> CgTypeRes := {
+    t := tokAt{toks, pos};
+    if (t == "OP:&" && tokAt{toks, pos + 1} == "KW:mut") {
+      inner := parseTypeSpec{toks, pos + 2, syms};
+      return CgTypeRes{strConcat{"MUTREF:", inner.tag}, inner.pos};
+    };
+    if (t == "OP:(") {
+      mut q : Int := pos + 1;
+      mut ptags := "";
+      mut count : Int := 0;
+      while (tokAt{toks, q} != "OP:)" && tokAt{toks, q} != "EOF:") {
+        if (tokKind{tokAt{toks, q}} == "ID" && tokAt{toks, q + 1} == "OP::") {
+          q <- q + 2;
+        };
+        pt := parseTypeSpec{toks, q, syms};
+        if (count == 0) { ptags <- pt.tag; }
+        else { ptags <- strConcat{ptags, strConcat{",", pt.tag}}; };
+        count <- count + 1;
+        q <- pt.pos;
+        if (tokAt{toks, q} == "OP:,") { q <- q + 1; };
+      };
+      if (tokAt{toks, q} == "OP:)") { q <- q + 1; };
+      if (tokAt{toks, q} == "OP:->") { q <- q + 1; };
+      rt := parseTypeSpec{toks, q, syms};
+      return CgTypeRes{strConcat{"FN:", strConcat{ptags, strConcat{"->", rt.tag}}}, rt.pos};
+    };
+    name := tokVal{t};
+    if (name == "List" && tokAt{toks, pos + 1} == "OP:<") {
+      inner := tokVal{tokAt{toks, pos + 2}};
+      if (inner == "String") { return CgTypeRes{"LIST_STR", pos + 4}; };
+      if (inner == "Float64") { return CgTypeRes{"LIST_F64", pos + 4}; };
+      if (inner == "Float32") { return CgTypeRes{"LIST_F32", pos + 4}; };
+      if (inner == "UInt8") { return CgTypeRes{"LIST_U8", pos + 4}; };
+      return CgTypeRes{"LIST_I64", pos + 4};
+    };
+    if (name == "Float64") { return CgTypeRes{"F64", pos + 1}; };
+    if (name == "Float32") { return CgTypeRes{"F32", pos + 1}; };
+    if (name == "Int32") { return CgTypeRes{"I32", pos + 1}; };
+    if (name == "UInt32") { return CgTypeRes{"U32", pos + 1}; };
+    if (name == "UInt64") { return CgTypeRes{"U64", pos + 1}; };
+    if (name == "UInt8") { return CgTypeRes{"U8", pos + 1}; };
+    if (name == "Arena") { return CgTypeRes{"ARENA", pos + 1}; };
+    if (name == "Bool") { return CgTypeRes{"BOOL", pos + 1}; };
+    if (name == "String") { return CgTypeRes{"STR", pos + 1}; };
+    if (name == "Unit") { return CgTypeRes{"UNIT", pos + 1}; };
+    if (name == "Int" || name == "Int64" || name == "Nat") {
+      return CgTypeRes{"I64", pos + 1};
+    };
+    if (strLen{lookupSymRaw{syms, strConcat{"@sum:", name}}} > 0) {
+      return CgTypeRes{strConcat{"SUM:", name}, pos + 1};
+    };
+    return CgTypeRes{strConcat{"CTX:", name}, pos + 1};
+  };
+
+  tagToCType : (tag : String) -> String := {
+    if (strStartsWith{tag, "MUTREF:"}) {
+      return strConcat{tagToCType{strSlice{tag, 7, strLen{tag}}}, "*"};
+    };
+    if (tag == "F64") { return "double"; };
+    if (tag == "F32") { return "float"; };
+    if (tag == "I32") { return "int32_t"; };
+    if (tag == "U32") { return "uint32_t"; };
+    if (tag == "U64") { return "uint64_t"; };
+    if (tag == "U8") { return "uint8_t"; };
+    if (tag == "ARENA") { return "dk_arena_t*"; };
+    if (tag == "BOOL") { return "bool"; };
+    if (tag == "STR") { return "dk_str_t"; };
+    if (tag == "UNIT") { return "void"; };
+    if (tag == "LIST_STR") { return "dk_list_str_t"; };
+    if (tag == "LIST_I64") { return "dk_list_i64_t"; };
+    if (tag == "LIST_F64") { return "dk_list_f64_t"; };
+    if (tag == "LIST_F32") { return "dk_list_f32_t"; };
+    if (tag == "LIST_U8") { return "dk_list_u8_t"; };
+    if (strStartsWith{tag, "FN:"}) { return "dk_closure_t"; };
+    if (strStartsWith{tag, "SUM:"}) {
+      return strConcat{"dk_sum_", strSlice{tag, 4, strLen{tag}}};
+    };
+    if (strStartsWith{tag, "CTX:"}) {
+      return strConcat{"dk_ctx_", strSlice{tag, 4, strLen{tag}}};
+    };
+    return "int64_t";
+  };
+
+  // Upcast a sealed variant `CTX:V` into `SUM:S` via `dk_inj_S_V(expr)` when needed
+  coerceToExpected : (code : String, actualTy : String, expectedTy : String) -> String := {
+    if (strStartsWith{actualTy, "CTX:"} && strStartsWith{expectedTy, "SUM:"}) {
+      vname := strSlice{actualTy, 4, strLen{actualTy}};
+      sname := strSlice{expectedTy, 4, strLen{expectedTy}};
+      return strConcat{"dk_inj_", strConcat{sname, strConcat{"_", strConcat{vname, strConcat{"(", strConcat{code, ")"}}}}}};
+    };
+    return code;
+  };
+
+  // Find free local variables referenced in a lambda body token range `[bodyStart, bodyEnd)`
+  findFreeCaptures : (toks : List<String>, bodyStart : Int, bodyEnd : Int, outerSyms : String, paramSet : String) -> List<String> := {
+    mut caps := listEmptyStr{};
+    mut seen : String := ";";
+    mut i : Int := bodyStart;
+    while (i < bodyEnd) {
+      t := tokAt{toks, i};
+      if (tokKind{t} == "ID") {
+        name := tokVal{t};
+        // Skip field names right after `.` and direct function calls `name{...}` unless `name` is a local closure
+        mut isField : Bool := false;
+        if (i > bodyStart && tokAt{toks, i - 1} == "OP:.") { isField <- true; };
+        if (!isField &&
+            strIndexOf{paramSet, strConcat{";", strConcat{name, ";"}}} < 0 &&
+            strIndexOf{seen, strConcat{";", strConcat{name, ";"}}} < 0 &&
+            lookupSymRaw{outerSyms, strConcat{"@local:", name}} == "YES") {
+          caps <- listPush{caps, name};
+          seen <- strConcat{seen, strConcat{name, ";"}};
+        };
+      };
+      i <- i + 1;
+    };
+    return caps;
+  };
+
+  cgIsTopFnDef : (toks : List<String>, pos : Int, syms : String) -> Bool := {
+    if (tokKind{tokAt{toks, pos}} != "ID") { return false; };
+    if (tokAt{toks, pos + 1} != "OP::" || tokAt{toks, pos + 2} != "OP:(") { return false; };
+    mut q : Int := pos + 3;
+    mut d : Int := 1;
+    while (d > 0 && tokAt{toks, q} != "EOF:") {
+      tk := tokAt{toks, q};
+      if (tk == "OP:(") { d <- d + 1; }
+      else if (tk == "OP:)") { d <- d - 1; };
+      q <- q + 1;
+    };
+    if (tokAt{toks, q} != "OP:->") { return false; };
+    rt := parseTypeSpec{toks, q + 1, syms};
+    mut rpos : Int := rt.pos;
+    if (tokAt{toks, rpos} == "OP::=") {
+      return tokAt{toks, rpos + 1} == "OP:{";
+    };
+    return false;
+  };
+
+  // ==========================================================================
+  // Expression Parser (Precedence Climbing + Closures + When + Field Access)
+  // ==========================================================================
+
+  parsePrimaryAtom : (toks : List<String>, pos : Int, syms : String, expected : String, nextId : Int) -> ParseRes := {
+    t := tokAt{toks, pos};
+    k := tokKind{t};
+    v := tokVal{t};
+
+    if (k == "INT") {
+      return ParseRes{strConcat{"INT64_C(", strConcat{v, ")"}}, pos + 1, "I64", "", nextId};
+    };
+    if (k == "FLT") {
+      return ParseRes{v, pos + 1, "F64", "", nextId};
+    };
+    if (k == "STR") {
+      return ParseRes{strConcat{"dk_str_from_cstr(\"", strConcat{v, "\")"}}, pos + 1, "STR", "", nextId};
+    };
+    if (k == "KW" && (v == "true" || v == "false")) {
+      return ParseRes{v, pos + 1, "BOOL", "", nextId};
+    };
+
+    // Lambda expression: `(p1 : T1, ...) -> R := { ... }`
+    if (cgIsLambdaAt{toks, pos}) {
+      mut q : Int := pos + 1;
+      mut pnames := listEmptyStr{};
+      mut ptags := listEmptyStr{};
+      mut ptagsCsv := "";
+      mut paramSet : String := ";";
+      mut lamSyms := syms;
+      mut expParams := listEmptyStr{};
+      if (strStartsWith{expected, "FN:"}) {
+        expParams <- splitCsv{fnParamsCsv{expected}};
+      };
+      mut idx : Int := 0;
+      while (tokAt{toks, q} != "OP:)" && tokAt{toks, q} != "EOF:") {
+        pname := tokVal{tokAt{toks, q}};
+        q <- q + 1;
+        mut ptag := "I64";
+        if (tokAt{toks, q} == "OP::") {
+          pt := parseTypeSpec{toks, q + 1, syms};
+          ptag <- pt.tag;
+          q <- pt.pos;
+        } else if (idx < listLen{expParams}) {
+          ptag <- listGet{expParams, idx};
+        };
+        pnames <- listPush{pnames, pname};
+        ptags <- listPush{ptags, ptag};
+        if (idx == 0) { ptagsCsv <- ptag; }
+        else { ptagsCsv <- strConcat{ptagsCsv, strConcat{",", ptag}}; };
+        paramSet <- strConcat{paramSet, strConcat{pname, ";"}};
+        lamSyms <- addSym{lamSyms, pname, ptag};
+        lamSyms <- addSym{lamSyms, strConcat{"@local:", pname}, "YES"};
+        idx <- idx + 1;
+        if (tokAt{toks, q} == "OP:,") { q <- q + 1; };
+      };
+      if (tokAt{toks, q} == "OP:)") { q <- q + 1; };
+      if (tokAt{toks, q} == "OP:->") { q <- q + 1; };
+      rt := parseTypeSpec{toks, q, syms};
+      q <- rt.pos;
+      if (tokAt{toks, q} == "OP::=") { q <- q + 1; };
+
+      // Find end of lambda body `{ ... }` to scan free captures
+      bodyStart := q;
+      mut scanB : Int := q;
+      if (tokAt{toks, scanB} == "OP:{") {
+        mut bd : Int := 1;
+        scanB <- scanB + 1;
+        while (bd > 0 && tokAt{toks, scanB} != "EOF:") {
+          if (tokAt{toks, scanB} == "OP:{") { bd <- bd + 1; }
+          else if (tokAt{toks, scanB} == "OP:}") { bd <- bd - 1; };
+          scanB <- scanB + 1;
+        };
+      };
+      caps := findFreeCaptures{toks, bodyStart, scanB, syms, paramSet};
+
+      lamId := nextId;
+      idStr := intToStr{lamId};
+      bodyRes := parseBlockStmts{toks, bodyStart, lamSyms, true, rt.tag, nextId + 1};
+
+      // Build C parameter list: `(void* _dk_env, T1 p1, ...)`
+      mut cParams := "void* _dk_env";
+      mut pi : Int := 0;
+      while (pi < listLen{pnames}) {
+        cParams <- strConcat{cParams, strConcat{", ", strConcat{tagToCType{listGet{ptags, pi}}, strConcat{" ", listGet{pnames, pi}}}}};
+        pi <- pi + 1;
+      };
+
+      mut envStruct := "";
+      mut envUnpack := " (void)_dk_env;\n";
+      mut mkFn := "";
+      mut callExpr := strConcat{"(dk_closure_t){ (void*)dk_lam_", strConcat{idStr, ", NULL }"}};
+
+      if (listLen{caps} > 0) {
+        mut envFields := "";
+        mut mkParams := "";
+        mut mkAssigns := "";
+        mut callArgs := "";
+        mut ci : Int := 0;
+        while (ci < listLen{caps}) {
+          cname := listGet{caps, ci};
+          ctag := lookupSym{syms, cname};
+          ctype := tagToCType{ctag};
+          envFields <- strConcat{envFields, strConcat{" ", strConcat{ctype, strConcat{" ", strConcat{cname, ";\n"}}}}};
+          if (ci == 0) {
+            mkParams <- strConcat{ctype, strConcat{" ", cname}};
+            callArgs <- cname;
+          } else {
+            mkParams <- strConcat{mkParams, strConcat{", ", strConcat{ctype, strConcat{" ", cname}}}};
+            callArgs <- strConcat{callArgs, strConcat{", ", cname}};
+          };
+          mkAssigns <- strConcat{mkAssigns, strConcat{" _e->", strConcat{cname, strConcat{" = ", strConcat{cname, ";\n"}}}}};
+          ci <- ci + 1;
+        };
+
+        envStruct <- strConcat{"typedef struct {\n", strConcat{envFields, strConcat{"} dk_env_", strConcat{idStr, ";\n"}}}};
+        envUnpack <- strConcat{" dk_env_", strConcat{idStr, "* _e = (dk_env_"}};
+        envUnpack <- strConcat{envUnpack, strConcat{idStr, "*)_dk_env;\n"}};
+        mut ui : Int := 0;
+        while (ui < listLen{caps}) {
+          cname := listGet{caps, ui};
+          ctype := tagToCType{lookupSym{syms, cname}};
+          envUnpack <- strConcat{envUnpack, strConcat{" ", strConcat{ctype, strConcat{" ", strConcat{cname, strConcat{" = _e->", strConcat{cname, ";\n"}}}}}}};
+          ui <- ui + 1;
+        };
+
+        mkFn <- strConcat{"static dk_closure_t dk_mk_lam_", strConcat{idStr, strConcat{"(", strConcat{mkParams, ") {\n"}}}};
+        mkFn <- strConcat{mkFn, strConcat{" dk_env_", strConcat{idStr, strConcat{"* _e = (dk_env_", strConcat{idStr, strConcat{"*)malloc(sizeof(dk_env_", strConcat{idStr, "));\n"}}}}}}};
+        mkFn <- strConcat{mkFn, mkAssigns};
+        mkFn <- strConcat{mkFn, strConcat{" return (dk_closure_t){ (void*)dk_lam_", strConcat{idStr, ", (void*)_e };\n}\n\n"}}};
+        callExpr <- strConcat{"dk_mk_lam_", strConcat{idStr, strConcat{"(", strConcat{callArgs, ")"}}}};
+      };
+
+      lamFn := strConcat{"static ", strConcat{tagToCType{rt.tag}, strConcat{" dk_lam_", strConcat{idStr, strConcat{"(", strConcat{cParams, strConcat{") {\n", strConcat{envUnpack, strConcat{bodyRes.code, "}\n\n"}}}}}}}}};
+      allLifted := strConcat{bodyRes.lifted, strConcat{envStruct, strConcat{lamFn, mkFn}}};
+      fnTag := strConcat{"FN:", strConcat{ptagsCsv, strConcat{"->", rt.tag}}};
+      return ParseRes{callExpr, bodyRes.pos, fnTag, allLifted, bodyRes.nextId};
+    };
+
+    // Pattern matching expression: `when (scrut) { pat -> expr; ... }`
+    if (t == "OP:&" && tokAt{toks, pos + 1} == "KW:mut" && tokKind{tokAt{toks, pos + 2}} == "ID") {
+      vname := tokVal{tokAt{toks, pos + 2}};
+      vty := lookupSym{syms, vname};
+      if (strStartsWith{vty, "MUTREF:"}) {
+        return ParseRes{vname, pos + 3, vty, "", nextId};
+      };
+      return ParseRes{strConcat{"(&", strConcat{vname, ")"}}, pos + 3, strConcat{"MUTREF:", vty}, "", nextId};
+    };
+
+    if (t == "KW:if") {
+      mut q : Int := pos + 1;
+      if (tokAt{toks, q} == "OP:(") { q <- q + 1; };
+      cond := parseOr{toks, q, syms, "BOOL", nextId};
+      mut lAcc := cond.lifted;
+      mut cId : Int := cond.nextId;
+      q <- cond.pos;
+      if (tokAt{toks, q} == "OP:)") { q <- q + 1; };
+      if (tokAt{toks, q} == "OP:{") { q <- q + 1; };
+      thenE := parseOr{toks, q, syms, expected, cId};
+      lAcc <- strConcat{lAcc, thenE.lifted};
+      cId <- thenE.nextId;
+      q <- thenE.pos;
+      if (tokAt{toks, q} == "OP:;") { q <- q + 1; };
+      if (tokAt{toks, q} == "OP:}") { q <- q + 1; };
+      mut elseCode := "0";
+      if (tokAt{toks, q} == "KW:else") {
+        q <- q + 1;
+        if (tokAt{toks, q} == "KW:if") {
+          elseE := parsePrimaryAtom{toks, q, syms, thenE.ty, cId};
+          lAcc <- strConcat{lAcc, elseE.lifted};
+          cId <- elseE.nextId;
+          elseCode <- elseE.code;
+          q <- elseE.pos;
+        } else {
+          if (tokAt{toks, q} == "OP:{") { q <- q + 1; };
+          elseE := parseOr{toks, q, syms, thenE.ty, cId};
+          lAcc <- strConcat{lAcc, elseE.lifted};
+          cId <- elseE.nextId;
+          elseCode <- elseE.code;
+          q <- elseE.pos;
+          if (tokAt{toks, q} == "OP:;") { q <- q + 1; };
+          if (tokAt{toks, q} == "OP:}") { q <- q + 1; };
+        };
+      };
+      code := strConcat{"((", strConcat{cond.code, strConcat{") ? (", strConcat{thenE.code, strConcat{") : (", strConcat{elseCode, "))"}}}}}};
+      return ParseRes{code, q, thenE.ty, lAcc, cId};
+    };
+
+    if (t == "KW:when") {
+      mut q : Int := pos + 1;
+      if (tokAt{toks, q} == "OP:(") { q <- q + 1; };
+      scrut := parseOr{toks, q, syms, "", nextId};
+      q <- scrut.pos;
+      if (tokAt{toks, q} == "OP:)") { q <- q + 1; };
+      if (tokAt{toks, q} == "OP:{") { q <- q + 1; };
+
+      mut liftedAcc := scrut.lifted;
+      mut curId : Int := scrut.nextId;
+      mut conds := listEmptyStr{};
+      mut exprs := listEmptyStr{};
+      mut armTy := expected;
+
+      while (tokAt{toks, q} != "OP:}" && tokAt{toks, q} != "EOF:") {
+        ptok := tokAt{toks, q};
+        mut armSyms := syms;
+        mut condC := "true";
+
+        if (ptok == "ID:_" || ptok == "KW:else") {
+          condC <- "true";
+          q <- q + 1;
+        } else if (ptok == "KW:true" || ptok == "KW:false") {
+          condC <- strConcat{"(", strConcat{scrut.code, strConcat{" == ", strConcat{tokVal{ptok}, ")"}}}};
+          q <- q + 1;
+        } else if (tokKind{ptok} == "INT") {
+          condC <- strConcat{"(", strConcat{scrut.code, strConcat{" == INT64_C(", strConcat{tokVal{ptok}, "))"}}}};
+          q <- q + 1;
+        } else if (tokKind{ptok} == "STR") {
+          condC <- strConcat{"dk_str_eq(", strConcat{scrut.code, strConcat{", dk_str_from_cstr(\"", strConcat{tokVal{ptok}, "\"))"}}}};
+          q <- q + 1;
+        } else if (tokKind{ptok} == "ID") {
+          vname := tokVal{ptok};
+          mut tagIdxStr := "0";
+          if (strStartsWith{scrut.ty, "SUM:"}) {
+            sname := strSlice{scrut.ty, 4, strLen{scrut.ty}};
+            tagIdxStr <- lookupSymRaw{syms, strConcat{"@tag:", strConcat{sname, strConcat{".", vname}}}};
+            if (strLen{tagIdxStr} == 0) { tagIdxStr <- "0"; };
+          };
+          condC <- strConcat{"((", strConcat{scrut.code, strConcat{").tag == ", strConcat{tagIdxStr, ")"}}}};
+          q <- q + 1;
+          if (tokAt{toks, q} == "OP:{") {
+            q <- q + 1;
+            fnames := splitCsv{lookupSymRaw{syms, strConcat{"@ctx_fnames:", vname}}};
+            ftypes := splitCsv{lookupSymRaw{syms, strConcat{"@ctx_ftypes:", vname}}};
+            mut fi : Int := 0;
+            while (tokAt{toks, q} != "OP:}" && tokAt{toks, q} != "EOF:") {
+              bname := tokVal{tokAt{toks, q}};
+              if (bname != "_" && fi < listLen{fnames}) {
+                realField := listGet{fnames, fi};
+                realTy := listGet{ftypes, fi};
+                aliasExpr := strConcat{"((", strConcat{scrut.code, strConcat{").data.v_", strConcat{vname, strConcat{".", strConcat{realField, ")"}}}}}};
+                armSyms <- addSym{armSyms, bname, realTy};
+                armSyms <- addSym{armSyms, strConcat{"@alias:", bname}, aliasExpr};
+              };
+              fi <- fi + 1;
+              q <- q + 1;
+              if (tokAt{toks, q} == "OP:,") { q <- q + 1; };
+            };
+            if (tokAt{toks, q} == "OP:}") { q <- q + 1; };
+          };
+        } else {
+          q <- q + 1;
+        };
+
+        if (tokAt{toks, q} == "OP:->") { q <- q + 1; };
+        armRes := parseOr{toks, q, armSyms, armTy, curId};
+        liftedAcc <- strConcat{liftedAcc, armRes.lifted};
+        curId <- armRes.nextId;
+        if (strLen{armTy} == 0) { armTy <- armRes.ty; };
+        armCode := coerceToExpected{armRes.code, armRes.ty, armTy};
+        conds <- listPush{conds, condC};
+        exprs <- listPush{exprs, armCode};
+        q <- armRes.pos;
+        if (tokAt{toks, q} == "OP:;") { q <- q + 1; };
+      };
+      if (tokAt{toks, q} == "OP:}") { q <- q + 1; };
+
+      // Build ISO C11 nested ternary from last arm backwards
+      armLen := listLen{exprs};
+      mut tern := "0";
+      if (armLen > 0) {
+        tern <- listGet{exprs, armLen - 1};
+        mut ai : Int := armLen - 2;
+        while (ai >= 0) {
+          cStr := listGet{conds, ai};
+          eStr := listGet{exprs, ai};
+          tern <- strConcat{"(", strConcat{cStr, strConcat{" ? ", strConcat{eStr, strConcat{" : ", strConcat{tern, ")"}}}}}};
+          ai <- ai - 1;
+        };
+      };
+      if (strLen{armTy} == 0) { armTy <- "I64"; };
+      return ParseRes{tern, q, armTy, liftedAcc, curId};
+    };
+
+    if (k == "OP" && v == "(") {
+      inner := parseOr{toks, pos + 1, syms, expected, nextId};
+      mut p : Int := inner.pos;
+      if (tokAt{toks, p} == "OP:)") { p <- p + 1; };
+      return ParseRes{strConcat{"(", strConcat{inner.code, ")"}}, p, inner.ty, inner.lifted, inner.nextId};
+    };
+
+    if (k == "ID") {
+      // Function call, closure call, or context constructor: `name{arg1, arg2}`
+      if (tokAt{toks, pos + 1} == "OP:{") {
+        mut p : Int := pos + 2;
+        mut argsCode := "";
+        mut firstArgTy := "I64";
+        mut argCount : Int := 0;
+        mut liftedAcc := "";
+        mut curId : Int := nextId;
+
+        // Expected parameter types for bidirectional lambda inference & variant upcasting
+        mut expParams := listEmptyStr{};
+        symTag := lookupSym{syms, v};
+        if (strLen{lookupSymRaw{syms, strConcat{"@fn_params:", v}}} > 0) {
+          expParams <- splitCsv{lookupSymRaw{syms, strConcat{"@fn_params:", v}}};
+        } else if (lookupSymRaw{syms, strConcat{"@ctx:", v}} == "YES") {
+          expParams <- splitCsv{lookupSymRaw{syms, strConcat{"@ctx_ftypes:", v}}};
+        } else if (strStartsWith{symTag, "FN:"}) {
+          expParams <- splitCsv{fnParamsCsv{symTag}};
+        };
+
+        while (tokAt{toks, p} != "OP:}" && tokAt{toks, p} != "EOF:") {
+          mut expArg := "";
+          if (argCount < listLen{expParams}) { expArg <- listGet{expParams, argCount}; };
+          a := parseOr{toks, p, syms, expArg, curId};
+          liftedAcc <- strConcat{liftedAcc, a.lifted};
+          curId <- a.nextId;
+          argC := coerceToExpected{a.code, a.ty, expArg};
+          if (argCount == 0) {
+            firstArgTy <- a.ty;
+            argsCode <- argC;
+          } else {
+            argsCode <- strConcat{argsCode, strConcat{", ", argC}};
+          };
+          argCount <- argCount + 1;
+          p <- a.pos;
+          if (tokAt{toks, p} == "OP:,") { p <- p + 1; };
+        };
+        if (tokAt{toks, p} == "OP:}") { p <- p + 1; };
+
+        if (v == "println") {
+          if (firstArgTy == "F64") {
+            return ParseRes{strConcat{"dk_println_f64(", strConcat{argsCode, ")"}}, p, "UNIT", liftedAcc, curId};
+          };
+          if (firstArgTy == "F32") {
+            return ParseRes{strConcat{"dk_println_f32(", strConcat{argsCode, ")"}}, p, "UNIT", liftedAcc, curId};
+          };
+          if (firstArgTy == "I32") {
+            return ParseRes{strConcat{"dk_println_i32(", strConcat{argsCode, ")"}}, p, "UNIT", liftedAcc, curId};
+          };
+          if (firstArgTy == "U32") {
+            return ParseRes{strConcat{"dk_println_u32(", strConcat{argsCode, ")"}}, p, "UNIT", liftedAcc, curId};
+          };
+          if (firstArgTy == "U64") {
+            return ParseRes{strConcat{"dk_println_u64(", strConcat{argsCode, ")"}}, p, "UNIT", liftedAcc, curId};
+          };
+          if (firstArgTy == "U8") {
+            return ParseRes{strConcat{"dk_println_u8(", strConcat{argsCode, ")"}}, p, "UNIT", liftedAcc, curId};
+          };
+          if (firstArgTy == "BOOL") {
+            return ParseRes{strConcat{"dk_println_bool(", strConcat{argsCode, ")"}}, p, "UNIT", liftedAcc, curId};
+          };
+          if (firstArgTy == "STR") {
+            return ParseRes{strConcat{"dk_println_str(", strConcat{argsCode, ")"}}, p, "UNIT", liftedAcc, curId};
+          };
+          return ParseRes{strConcat{"dk_println_i64(", strConcat{argsCode, ")"}}, p, "UNIT", liftedAcc, curId};
+        };
+        if (v == "eprintln") {
+          return ParseRes{strConcat{"dk_io_eprintln(", strConcat{argsCode, ")"}}, p, "UNIT", liftedAcc, curId};
+        };
+        if (v == "print") {
+          return ParseRes{strConcat{"dk_io_print(", strConcat{argsCode, ")"}}, p, "UNIT", liftedAcc, curId};
+        };
+        if (v == "writeStdout") {
+          return ParseRes{strConcat{"dk_io_write_stdout(", strConcat{argsCode, ")"}}, p, "UNIT", liftedAcc, curId};
+        };
+        if (v == "readStdinLine") {
+          return ParseRes{"dk_io_read_stdin_line()", p, "STR", liftedAcc, curId};
+        };
+        if (v == "readStdinExact") {
+          return ParseRes{strConcat{"dk_io_read_stdin_exact(", strConcat{argsCode, ")"}}, p, "STR", liftedAcc, curId};
+        };
+        if (v == "exitProcess") {
+          return ParseRes{strConcat{"dk_sys_exit(", strConcat{argsCode, ")"}}, p, "UNIT", liftedAcc, curId};
+        };
+        if (v == "cwd") {
+          return ParseRes{"dk_sys_cwd()", p, "STR", liftedAcc, curId};
+        };
+        if (v == "envGet") {
+          return ParseRes{strConcat{"dk_sys_env_get(", strConcat{argsCode, ")"}}, p, "STR", liftedAcc, curId};
+        };
+        if (v == "envHas") {
+          return ParseRes{strConcat{"dk_sys_env_has(", strConcat{argsCode, ")"}}, p, "BOOL", liftedAcc, curId};
+        };
+        if (v == "execStatus") {
+          return ParseRes{strConcat{"dk_sys_exec_status(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId};
+        };
+        if (v == "execStdout") {
+          return ParseRes{strConcat{"dk_sys_exec_stdout(", strConcat{argsCode, ")"}}, p, "STR", liftedAcc, curId};
+        };
+        if (v == "removeFile") {
+          return ParseRes{strConcat{"dk_io_remove_file(", strConcat{argsCode, ")"}}, p, "UNIT", liftedAcc, curId};
+        };
+        if (v == "mkdirAll") {
+          return ParseRes{strConcat{"dk_io_mkdir_all(", strConcat{argsCode, ")"}}, p, "UNIT", liftedAcc, curId};
+        };
+        if (v == "readDir") {
+          return ParseRes{strConcat{"dk_io_read_dir(", strConcat{argsCode, ")"}}, p, "LIST_STR", liftedAcc, curId};
+        };
+        if (v == "strSplit") {
+          return ParseRes{strConcat{"dk_str_split(", strConcat{argsCode, ")"}}, p, "LIST_STR", liftedAcc, curId};
+        };
+        if (v == "strJoin") {
+          return ParseRes{strConcat{"dk_str_join(", strConcat{argsCode, ")"}}, p, "STR", liftedAcc, curId};
+        };
+        if (v == "hpcSumRangeF64") {
+          return ParseRes{strConcat{"dk_hpc_sum_range_f64(", strConcat{argsCode, ")"}}, p, "F64", liftedAcc, curId};
+        };
+        if (v == "simdWidthF64") {
+          return ParseRes{"dk_simd_width_f64()", p, "I64", liftedAcc, curId};
+        };
+        if (v == "simdVecAddF64") {
+          return ParseRes{strConcat{"dk_simd_vec_add_f64(", strConcat{argsCode, ")"}}, p, "LIST_F64", liftedAcc, curId};
+        };
+        if (v == "simdVecMulF64") {
+          return ParseRes{strConcat{"dk_simd_vec_mul_f64(", strConcat{argsCode, ")"}}, p, "LIST_F64", liftedAcc, curId};
+        };
+        if (v == "simdVecSaxpyF64") {
+          return ParseRes{strConcat{"dk_simd_vec_saxpy_f64(", strConcat{argsCode, ")"}}, p, "LIST_F64", liftedAcc, curId};
+        };
+        if (v == "simdVecDotF64") {
+          return ParseRes{strConcat{"dk_simd_vec_dot_f64(", strConcat{argsCode, ")"}}, p, "F64", liftedAcc, curId};
+        };
+        if (v == "simdVecSumF64") {
+          return ParseRes{strConcat{"dk_simd_vec_sum_f64(", strConcat{argsCode, ")"}}, p, "F64", liftedAcc, curId};
+        };
+        if (v == "hpcAtomicNew") {
+          return ParseRes{strConcat{"dk_atomic_i64_new(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId};
+        };
+        if (v == "hpcAtomicLoad") {
+          return ParseRes{strConcat{"dk_atomic_i64_load(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId};
+        };
+        if (v == "hpcAtomicStore") {
+          return ParseRes{strConcat{"dk_atomic_i64_store(", strConcat{argsCode, ")"}}, p, "UNIT", liftedAcc, curId};
+        };
+        if (v == "hpcAtomicAdd") {
+          return ParseRes{strConcat{"dk_atomic_i64_add(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId};
+        };
+        if (v == "hpcAtomicCas") {
+          return ParseRes{strConcat{"dk_atomic_i64_cas(", strConcat{argsCode, ")"}}, p, "BOOL", liftedAcc, curId};
+        };
+        if (v == "hpcChanNew") {
+          return ParseRes{strConcat{"dk_chan_i64_new(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId};
+        };
+        if (v == "hpcChanSend") {
+          return ParseRes{strConcat{"dk_chan_i64_send(", strConcat{argsCode, ")"}}, p, "BOOL", liftedAcc, curId};
+        };
+        if (v == "hpcChanRecv") {
+          return ParseRes{strConcat{"dk_chan_i64_recv(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId};
+        };
+        if (v == "hpcChanLen") {
+          return ParseRes{strConcat{"dk_chan_i64_len(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId};
+        };
+        if (v == "hpcChanClose") {
+          return ParseRes{strConcat{"dk_chan_i64_close(", strConcat{argsCode, ")"}}, p, "UNIT", liftedAcc, curId};
+        };
+        if (v == "hpcParFor") {
+          return ParseRes{strConcat{"dk_hpc_par_for(", strConcat{argsCode, ")"}}, p, "UNIT", liftedAcc, curId};
+        };
+        if (v == "hpcParReduceF64") {
+          return ParseRes{strConcat{"dk_hpc_par_reduce_f64(", strConcat{argsCode, ")"}}, p, "F64", liftedAcc, curId};
+        };
+        if (v == "gpuDeviceCount") {
+          return ParseRes{"dk_gpu_device_count()", p, "I64", liftedAcc, curId};
+        };
+        if (v == "gpuBackendName") {
+          return ParseRes{"dk_gpu_backend_name()", p, "STR", liftedAcc, curId};
+        };
+        if (v == "listEmptyF32") { return ParseRes{"dk_list_f32_empty()", p, "LIST_F32", liftedAcc, curId}; };
+        if (v == "listZerosF32") { return ParseRes{strConcat{"dk_list_f32_zeros(", strConcat{argsCode, ")"}}, p, "LIST_F32", liftedAcc, curId}; };
+        if (v == "listSetF32") { return ParseRes{strConcat{"dk_list_f32_set(", strConcat{argsCode, ")"}}, p, "UNIT", liftedAcc, curId}; };
+        if (v == "listFreeF32") { return ParseRes{strConcat{"dk_list_f32_free(", strConcat{argsCode, ")"}}, p, "UNIT", liftedAcc, curId}; };
+        if (v == "listEmptyU8") { return ParseRes{"dk_list_u8_empty()", p, "LIST_U8", liftedAcc, curId}; };
+        if (v == "listZerosU8") { return ParseRes{strConcat{"dk_list_u8_zeros(", strConcat{argsCode, ")"}}, p, "LIST_U8", liftedAcc, curId}; };
+        if (v == "listSetU8") { return ParseRes{strConcat{"dk_list_u8_set(", strConcat{argsCode, ")"}}, p, "UNIT", liftedAcc, curId}; };
+        if (v == "listFreeU8") { return ParseRes{strConcat{"dk_list_u8_free(", strConcat{argsCode, ")"}}, p, "UNIT", liftedAcc, curId}; };
+        if (v == "f64ToF32") { return ParseRes{strConcat{"dk_f64_to_f32(", strConcat{argsCode, ")"}}, p, "F32", liftedAcc, curId}; };
+        if (v == "f32ToF64") { return ParseRes{strConcat{"dk_f32_to_f64(", strConcat{argsCode, ")"}}, p, "F64", liftedAcc, curId}; };
+        if (v == "intToF32") { return ParseRes{strConcat{"dk_int_to_f32(", strConcat{argsCode, ")"}}, p, "F32", liftedAcc, curId}; };
+        if (v == "f32ToInt") { return ParseRes{strConcat{"dk_f32_to_int(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId}; };
+        if (v == "intToU8") { return ParseRes{strConcat{"dk_int_to_u8(", strConcat{argsCode, ")"}}, p, "U8", liftedAcc, curId}; };
+        if (v == "u8ToInt") { return ParseRes{strConcat{"dk_u8_to_int(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId}; };
+        if (v == "intToI32") { return ParseRes{strConcat{"dk_int_to_i32(", strConcat{argsCode, ")"}}, p, "I32", liftedAcc, curId}; };
+        if (v == "i32ToInt") { return ParseRes{strConcat{"dk_i32_to_int(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId}; };
+        if (v == "intToU32") { return ParseRes{strConcat{"dk_int_to_u32(", strConcat{argsCode, ")"}}, p, "U32", liftedAcc, curId}; };
+        if (v == "u32ToInt") { return ParseRes{strConcat{"dk_u32_to_int(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId}; };
+        if (v == "intToU64") { return ParseRes{strConcat{"dk_int_to_u64(", strConcat{argsCode, ")"}}, p, "U64", liftedAcc, curId}; };
+        if (v == "u64ToInt") { return ParseRes{strConcat{"dk_u64_to_int(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId}; };
+        if (v == "arenaNew") { return ParseRes{strConcat{"dk_arena_new(", strConcat{argsCode, ")"}}, p, "ARENA", liftedAcc, curId}; };
+        if (v == "arenaAllocF64") { return ParseRes{strConcat{"dk_arena_alloc_f64(", strConcat{argsCode, ")"}}, p, "LIST_F64", liftedAcc, curId}; };
+        if (v == "arenaAllocI64") { return ParseRes{strConcat{"dk_arena_alloc_i64(", strConcat{argsCode, ")"}}, p, "LIST_I64", liftedAcc, curId}; };
+        if (v == "arenaAllocF32") { return ParseRes{strConcat{"dk_arena_alloc_f32(", strConcat{argsCode, ")"}}, p, "LIST_F32", liftedAcc, curId}; };
+        if (v == "arenaUsed") { return ParseRes{strConcat{"dk_arena_used(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId}; };
+        if (v == "arenaReset") { return ParseRes{strConcat{"dk_arena_reset(", strConcat{argsCode, ")"}}, p, "UNIT", liftedAcc, curId}; };
+        if (v == "mutexNew") { return ParseRes{strConcat{"dk_mutex_i64_new(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId}; };
+        if (v == "mutexLock") { return ParseRes{strConcat{"dk_mutex_i64_lock(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId}; };
+        if (v == "mutexUnlockSet") { return ParseRes{strConcat{"dk_mutex_i64_unlock_set(", strConcat{argsCode, ")"}}, p, "UNIT", liftedAcc, curId}; };
+        if (v == "mutexAdd") { return ParseRes{strConcat{"dk_mutex_i64_add(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId}; };
+        if (v == "mutexFree") { return ParseRes{strConcat{"dk_mutex_i64_free(", strConcat{argsCode, ")"}}, p, "UNIT", liftedAcc, curId}; };
+        if (v == "taskSpawn") { return ParseRes{strConcat{"dk_task_spawn(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId}; };
+        if (v == "taskAwait") { return ParseRes{strConcat{"dk_task_await(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId}; };
+        if (v == "fileOpen") { return ParseRes{strConcat{"dk_io_file_open(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId}; };
+        if (v == "fileClose") { return ParseRes{strConcat{"dk_io_file_close(", strConcat{argsCode, ")"}}, p, "UNIT", liftedAcc, curId}; };
+        if (v == "fileReadLine") { return ParseRes{strConcat{"dk_io_file_read_line(", strConcat{argsCode, ")"}}, p, "STR", liftedAcc, curId}; };
+        if (v == "fileReadChunk") { return ParseRes{strConcat{"dk_io_file_read_chunk(", strConcat{argsCode, ")"}}, p, "STR", liftedAcc, curId}; };
+        if (v == "fileWriteStr") { return ParseRes{strConcat{"dk_io_file_write_str(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId}; };
+        if (v == "fileFlush") { return ParseRes{strConcat{"dk_io_file_flush(", strConcat{argsCode, ")"}}, p, "UNIT", liftedAcc, curId}; };
+        if (v == "fileEof") { return ParseRes{strConcat{"dk_io_file_eof(", strConcat{argsCode, ")"}}, p, "BOOL", liftedAcc, curId}; };
+        if (v == "fileSize") { return ParseRes{strConcat{"dk_io_file_size(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId}; };
+        if (v == "isDir") { return ParseRes{strConcat{"dk_io_is_dir(", strConcat{argsCode, ")"}}, p, "BOOL", liftedAcc, curId}; };
+        if (v == "isFile") { return ParseRes{strConcat{"dk_io_is_file(", strConcat{argsCode, ")"}}, p, "BOOL", liftedAcc, curId}; };
+        if (v == "renameFile") { return ParseRes{strConcat{"dk_io_rename_file(", strConcat{argsCode, ")"}}, p, "BOOL", liftedAcc, curId}; };
+        if (v == "removeDir") { return ParseRes{strConcat{"dk_io_remove_dir(", strConcat{argsCode, ")"}}, p, "BOOL", liftedAcc, curId}; };
+        if (v == "tempDir") { return ParseRes{"dk_io_temp_dir()", p, "STR", liftedAcc, curId}; };
+        if (v == "sleepMs") { return ParseRes{strConcat{"dk_sys_sleep_ms(", strConcat{argsCode, ")"}}, p, "UNIT", liftedAcc, curId}; };
+        if (v == "envSet") { return ParseRes{strConcat{"dk_sys_env_set(", strConcat{argsCode, ")"}}, p, "BOOL", liftedAcc, curId}; };
+        if (v == "pid") { return ParseRes{"dk_sys_pid()", p, "I64", liftedAcc, curId}; };
+        if (v == "platformOs") { return ParseRes{"dk_sys_platform_os()", p, "STR", liftedAcc, curId}; };
+        if (v == "platformArch") { return ParseRes{"dk_sys_platform_arch()", p, "STR", liftedAcc, curId}; };
+        if (v == "cpuCount") { return ParseRes{"dk_sys_cpu_count()", p, "I64", liftedAcc, curId}; };
+        if (v == "monotonicNs") { return ParseRes{"dk_sys_monotonic_ns()", p, "I64", liftedAcc, curId}; };
+        if (v == "wallMs") { return ParseRes{"dk_sys_wall_ms()", p, "I64", liftedAcc, curId}; };
+        if (v == "execPipe") { return ParseRes{strConcat{"dk_sys_exec_pipe(", strConcat{argsCode, ")"}}, p, "STR", liftedAcc, curId}; };
+        if (v == "tcpListen") { return ParseRes{strConcat{"dk_net_tcp_listen(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId}; };
+        if (v == "tcpLocalPort") { return ParseRes{strConcat{"dk_net_tcp_local_port(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId}; };
+        if (v == "tcpAccept") { return ParseRes{strConcat{"dk_net_tcp_accept(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId}; };
+        if (v == "tcpConnect") { return ParseRes{strConcat{"dk_net_tcp_connect(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId}; };
+        if (v == "tcpSend") { return ParseRes{strConcat{"dk_net_tcp_send(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId}; };
+        if (v == "tcpRecv") { return ParseRes{strConcat{"dk_net_tcp_recv(", strConcat{argsCode, ")"}}, p, "STR", liftedAcc, curId}; };
+        if (v == "tcpClose") { return ParseRes{strConcat{"dk_net_tcp_close(", strConcat{argsCode, ")"}}, p, "UNIT", liftedAcc, curId}; };
+        if (v == "udpBind") { return ParseRes{strConcat{"dk_net_udp_bind(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId}; };
+        if (v == "udpSendTo") { return ParseRes{strConcat{"dk_net_udp_send_to(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId}; };
+        if (v == "udpRecv") { return ParseRes{strConcat{"dk_net_udp_recv(", strConcat{argsCode, ")"}}, p, "STR", liftedAcc, curId}; };
+        if (v == "udpClose") { return ParseRes{strConcat{"dk_net_udp_close(", strConcat{argsCode, ")"}}, p, "UNIT", liftedAcc, curId}; };
+        if (v == "dnsResolve") { return ParseRes{strConcat{"dk_net_dns_resolve(", strConcat{argsCode, ")"}}, p, "STR", liftedAcc, curId}; };
+        if (v == "httpGet") { return ParseRes{strConcat{"dk_net_http_get(", strConcat{argsCode, ")"}}, p, "STR", liftedAcc, curId}; };
+        if (v == "dlOpen") { return ParseRes{strConcat{"dk_ffi_dl_open(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId}; };
+        if (v == "dlSym") { return ParseRes{strConcat{"dk_ffi_dl_sym(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId}; };
+        if (v == "dlClose") { return ParseRes{strConcat{"dk_ffi_dl_close(", strConcat{argsCode, ")"}}, p, "UNIT", liftedAcc, curId}; };
+        if (v == "dlError") { return ParseRes{"dk_ffi_dl_error()", p, "STR", liftedAcc, curId}; };
+        if (v == "ffiCallF64_1") { return ParseRes{strConcat{"dk_ffi_call_f64_1(", strConcat{argsCode, ")"}}, p, "F64", liftedAcc, curId}; };
+        if (v == "ffiCallI64_1") { return ParseRes{strConcat{"dk_ffi_call_i64_1(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId}; };
+        if (v == "ffiCallI64_2") { return ParseRes{strConcat{"dk_ffi_call_i64_2(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId}; };
+        if (v == "ptrAlloc") { return ParseRes{strConcat{"dk_ffi_ptr_alloc(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId}; };
+        if (v == "ptrFree") { return ParseRes{strConcat{"dk_ffi_ptr_free(", strConcat{argsCode, ")"}}, p, "UNIT", liftedAcc, curId}; };
+        if (v == "ptrReadU8") { return ParseRes{strConcat{"dk_ffi_ptr_read_u8(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId}; };
+        if (v == "ptrWriteU8") { return ParseRes{strConcat{"dk_ffi_ptr_write_u8(", strConcat{argsCode, ")"}}, p, "UNIT", liftedAcc, curId}; };
+        if (v == "ptrReadI32") { return ParseRes{strConcat{"dk_ffi_ptr_read_i32(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId}; };
+        if (v == "ptrWriteI32") { return ParseRes{strConcat{"dk_ffi_ptr_write_i32(", strConcat{argsCode, ")"}}, p, "UNIT", liftedAcc, curId}; };
+        if (v == "ptrReadI64") { return ParseRes{strConcat{"dk_ffi_ptr_read_i64(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId}; };
+        if (v == "ptrWriteI64") { return ParseRes{strConcat{"dk_ffi_ptr_write_i64(", strConcat{argsCode, ")"}}, p, "UNIT", liftedAcc, curId}; };
+        if (v == "ptrReadF64") { return ParseRes{strConcat{"dk_ffi_ptr_read_f64(", strConcat{argsCode, ")"}}, p, "F64", liftedAcc, curId}; };
+        if (v == "ptrWriteF64") { return ParseRes{strConcat{"dk_ffi_ptr_write_f64(", strConcat{argsCode, ")"}}, p, "UNIT", liftedAcc, curId}; };
+        if (v == "ptrCopy") { return ParseRes{strConcat{"dk_ffi_ptr_copy(", strConcat{argsCode, ")"}}, p, "UNIT", liftedAcc, curId}; };
+        if (v == "fdOpen") { return ParseRes{strConcat{"dk_ffi_fd_open(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId}; };
+        if (v == "fdClose") { return ParseRes{strConcat{"dk_ffi_fd_close(", strConcat{argsCode, ")"}}, p, "UNIT", liftedAcc, curId}; };
+        if (v == "fdRead") { return ParseRes{strConcat{"dk_ffi_fd_read(", strConcat{argsCode, ")"}}, p, "STR", liftedAcc, curId}; };
+        if (v == "fdWrite") { return ParseRes{strConcat{"dk_ffi_fd_write(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId}; };
+        if (v == "fdSeek") { return ParseRes{strConcat{"dk_ffi_fd_seek(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId}; };
+        if (v == "fdIoctl") { return ParseRes{strConcat{"dk_ffi_fd_ioctl(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId}; };
+        if (v == "guiCreateWindow") { return ParseRes{strConcat{"dk_gui_create_window(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId}; };
+        if (v == "guiDestroyWindow") { return ParseRes{strConcat{"dk_gui_destroy_window(", strConcat{argsCode, ")"}}, p, "UNIT", liftedAcc, curId}; };
+        if (v == "guiIsOpen") { return ParseRes{strConcat{"dk_gui_is_open(", strConcat{argsCode, ")"}}, p, "BOOL", liftedAcc, curId}; };
+        if (v == "guiPollEvent") { return ParseRes{strConcat{"dk_gui_poll_event(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId}; };
+        if (v == "guiLastKey") { return ParseRes{strConcat{"dk_gui_last_key(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId}; };
+        if (v == "guiMouseX") { return ParseRes{strConcat{"dk_gui_mouse_x(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId}; };
+        if (v == "guiMouseY") { return ParseRes{strConcat{"dk_gui_mouse_y(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId}; };
+        if (v == "guiClear") { return ParseRes{strConcat{"dk_gui_clear(", strConcat{argsCode, ")"}}, p, "UNIT", liftedAcc, curId}; };
+        if (v == "guiSetPixel") { return ParseRes{strConcat{"dk_gui_set_pixel(", strConcat{argsCode, ")"}}, p, "UNIT", liftedAcc, curId}; };
+        if (v == "guiGetPixel") { return ParseRes{strConcat{"dk_gui_get_pixel(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId}; };
+        if (v == "guiFillRect") { return ParseRes{strConcat{"dk_gui_fill_rect(", strConcat{argsCode, ")"}}, p, "UNIT", liftedAcc, curId}; };
+        if (v == "guiDrawLine") { return ParseRes{strConcat{"dk_gui_draw_line(", strConcat{argsCode, ")"}}, p, "UNIT", liftedAcc, curId}; };
+        if (v == "guiDrawCircle") { return ParseRes{strConcat{"dk_gui_draw_circle(", strConcat{argsCode, ")"}}, p, "UNIT", liftedAcc, curId}; };
+        if (v == "guiPresent") { return ParseRes{strConcat{"dk_gui_present(", strConcat{argsCode, ")"}}, p, "UNIT", liftedAcc, curId}; };
+        if (v == "guiSavePpm") { return ParseRes{strConcat{"dk_gui_save_ppm(", strConcat{argsCode, ")"}}, p, "BOOL", liftedAcc, curId}; };
+        if (v == "guiBackend") { return ParseRes{strConcat{"dk_gui_backend(", strConcat{argsCode, ")"}}, p, "STR", liftedAcc, curId}; };
+        if (v == "rwlockNew") { return ParseRes{strConcat{"dk_rwlock_new(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId}; };
+        if (v == "rwlockRead") { return ParseRes{strConcat{"dk_rwlock_read(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId}; };
+        if (v == "rwlockWrite") { return ParseRes{strConcat{"dk_rwlock_write(", strConcat{argsCode, ")"}}, p, "UNIT", liftedAcc, curId}; };
+        if (v == "rwlockFree") { return ParseRes{strConcat{"dk_rwlock_free(", strConcat{argsCode, ")"}}, p, "UNIT", liftedAcc, curId}; };
+        if (v == "condNew") { return ParseRes{"dk_cond_new()", p, "I64", liftedAcc, curId}; };
+        if (v == "condSignal") { return ParseRes{strConcat{"dk_cond_signal(", strConcat{argsCode, ")"}}, p, "UNIT", liftedAcc, curId}; };
+        if (v == "condBroadcast") { return ParseRes{strConcat{"dk_cond_broadcast(", strConcat{argsCode, ")"}}, p, "UNIT", liftedAcc, curId}; };
+        if (v == "condWaitFlag") { return ParseRes{strConcat{"dk_cond_wait_flag(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId}; };
+        if (v == "condFree") { return ParseRes{strConcat{"dk_cond_free(", strConcat{argsCode, ")"}}, p, "UNIT", liftedAcc, curId}; };
+        if (v == "barrierNew") { return ParseRes{strConcat{"dk_barrier_new(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId}; };
+        if (v == "barrierWait") { return ParseRes{strConcat{"dk_barrier_wait(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId}; };
+        if (v == "barrierFree") { return ParseRes{strConcat{"dk_barrier_free(", strConcat{argsCode, ")"}}, p, "UNIT", liftedAcc, curId}; };
+        if (v == "testReset") { return ParseRes{"dk_test_reset()", p, "UNIT", liftedAcc, curId}; };
+        if (v == "testPassed") { return ParseRes{"dk_test_passed()", p, "I64", liftedAcc, curId}; };
+        if (v == "testFailed") { return ParseRes{"dk_test_failed()", p, "I64", liftedAcc, curId}; };
+        if (v == "assertTrue") { return ParseRes{strConcat{"dk_test_assert_true(", strConcat{argsCode, ")"}}, p, "BOOL", liftedAcc, curId}; };
+        if (v == "assertEqInt") { return ParseRes{strConcat{"dk_test_assert_eq_int(", strConcat{argsCode, ")"}}, p, "BOOL", liftedAcc, curId}; };
+        if (v == "assertEqStr") { return ParseRes{strConcat{"dk_test_assert_eq_str(", strConcat{argsCode, ")"}}, p, "BOOL", liftedAcc, curId}; };
+        if (v == "assertEqBool") { return ParseRes{strConcat{"dk_test_assert_eq_bool(", strConcat{argsCode, ")"}}, p, "BOOL", liftedAcc, curId}; };
+        if (v == "assertApprox") { return ParseRes{strConcat{"dk_test_assert_approx(", strConcat{argsCode, ")"}}, p, "BOOL", liftedAcc, curId}; };
+        if (v == "testSummary") { return ParseRes{"dk_test_summary()", p, "I64", liftedAcc, curId}; };
+        if (v == "strUpper") { return ParseRes{strConcat{"dk_str_upper(", strConcat{argsCode, ")"}}, p, "STR", liftedAcc, curId}; };
+        if (v == "strLower") { return ParseRes{strConcat{"dk_str_lower(", strConcat{argsCode, ")"}}, p, "STR", liftedAcc, curId}; };
+        if (v == "strContains") { return ParseRes{strConcat{"dk_str_contains(", strConcat{argsCode, ")"}}, p, "BOOL", liftedAcc, curId}; };
+        if (v == "strLastIndexOf") { return ParseRes{strConcat{"dk_str_last_index_of(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId}; };
+        if (v == "strRepeat") { return ParseRes{strConcat{"dk_str_repeat(", strConcat{argsCode, ")"}}, p, "STR", liftedAcc, curId}; };
+        if (v == "strPadLeft") { return ParseRes{strConcat{"dk_str_pad_left(", strConcat{argsCode, ")"}}, p, "STR", liftedAcc, curId}; };
+        if (v == "strPadRight") { return ParseRes{strConcat{"dk_str_pad_right(", strConcat{argsCode, ")"}}, p, "STR", liftedAcc, curId}; };
+        if (v == "strUtf8Len") { return ParseRes{strConcat{"dk_str_utf8_len(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId}; };
+        if (v == "strByteAt") { return ParseRes{strConcat{"dk_str_byte_at(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId}; };
+        if (v == "sbNew") { return ParseRes{"dk_sb_new()", p, "I64", liftedAcc, curId}; };
+        if (v == "sbAppend") { return ParseRes{strConcat{"dk_sb_append(", strConcat{argsCode, ")"}}, p, "UNIT", liftedAcc, curId}; };
+        if (v == "sbAppendInt") { return ParseRes{strConcat{"dk_sb_append_int(", strConcat{argsCode, ")"}}, p, "UNIT", liftedAcc, curId}; };
+        if (v == "sbLen") { return ParseRes{strConcat{"dk_sb_len(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId}; };
+        if (v == "sbToStr") { return ParseRes{strConcat{"dk_sb_to_str(", strConcat{argsCode, ")"}}, p, "STR", liftedAcc, curId}; };
+        if (v == "sbClear") { return ParseRes{strConcat{"dk_sb_clear(", strConcat{argsCode, ")"}}, p, "UNIT", liftedAcc, curId}; };
+        if (v == "sbFree") { return ParseRes{strConcat{"dk_sb_free(", strConcat{argsCode, ")"}}, p, "UNIT", liftedAcc, curId}; };
+        if (v == "mapStrNew") { return ParseRes{"dk_map_str_new()", p, "I64", liftedAcc, curId}; };
+        if (v == "mapStrSet") { return ParseRes{strConcat{"dk_map_str_set(", strConcat{argsCode, ")"}}, p, "UNIT", liftedAcc, curId}; };
+        if (v == "mapStrGet") { return ParseRes{strConcat{"dk_map_str_get(", strConcat{argsCode, ")"}}, p, "STR", liftedAcc, curId}; };
+        if (v == "mapStrHas") { return ParseRes{strConcat{"dk_map_has(", strConcat{argsCode, ")"}}, p, "BOOL", liftedAcc, curId}; };
+        if (v == "mapStrRemove") { return ParseRes{strConcat{"dk_map_remove(", strConcat{argsCode, ")"}}, p, "BOOL", liftedAcc, curId}; };
+        if (v == "mapStrLen") { return ParseRes{strConcat{"dk_map_len(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId}; };
+        if (v == "mapStrKeys") { return ParseRes{strConcat{"dk_map_keys(", strConcat{argsCode, ")"}}, p, "LIST_STR", liftedAcc, curId}; };
+        if (v == "mapStrFree") { return ParseRes{strConcat{"dk_map_free(", strConcat{argsCode, ")"}}, p, "UNIT", liftedAcc, curId}; };
+        if (v == "mapIntNew") { return ParseRes{"dk_map_int_new()", p, "I64", liftedAcc, curId}; };
+        if (v == "mapIntSet") { return ParseRes{strConcat{"dk_map_int_set(", strConcat{argsCode, ")"}}, p, "UNIT", liftedAcc, curId}; };
+        if (v == "mapIntGet") { return ParseRes{strConcat{"dk_map_int_get(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId}; };
+        if (v == "mapIntHas") { return ParseRes{strConcat{"dk_map_has(", strConcat{argsCode, ")"}}, p, "BOOL", liftedAcc, curId}; };
+        if (v == "mapIntRemove") { return ParseRes{strConcat{"dk_map_remove(", strConcat{argsCode, ")"}}, p, "BOOL", liftedAcc, curId}; };
+        if (v == "mapIntLen") { return ParseRes{strConcat{"dk_map_len(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId}; };
+        if (v == "mapIntKeys") { return ParseRes{strConcat{"dk_map_keys(", strConcat{argsCode, ")"}}, p, "LIST_STR", liftedAcc, curId}; };
+        if (v == "mapIntFree") { return ParseRes{strConcat{"dk_map_free(", strConcat{argsCode, ")"}}, p, "UNIT", liftedAcc, curId}; };
+        if (v == "setStrNew") { return ParseRes{"dk_set_str_new()", p, "I64", liftedAcc, curId}; };
+        if (v == "setStrAdd") { return ParseRes{strConcat{"dk_set_str_add(", strConcat{argsCode, ")"}}, p, "UNIT", liftedAcc, curId}; };
+        if (v == "setStrHas") { return ParseRes{strConcat{"dk_map_has(", strConcat{argsCode, ")"}}, p, "BOOL", liftedAcc, curId}; };
+        if (v == "setStrRemove") { return ParseRes{strConcat{"dk_map_remove(", strConcat{argsCode, ")"}}, p, "BOOL", liftedAcc, curId}; };
+        if (v == "setStrLen") { return ParseRes{strConcat{"dk_map_len(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId}; };
+        if (v == "setStrFree") { return ParseRes{strConcat{"dk_map_free(", strConcat{argsCode, ")"}}, p, "UNIT", liftedAcc, curId}; };
+        if (v == "dequeNew") { return ParseRes{"dk_deque_new()", p, "I64", liftedAcc, curId}; };
+        if (v == "dequePushBack") { return ParseRes{strConcat{"dk_deque_push_back(", strConcat{argsCode, ")"}}, p, "UNIT", liftedAcc, curId}; };
+        if (v == "dequePushFront") { return ParseRes{strConcat{"dk_deque_push_front(", strConcat{argsCode, ")"}}, p, "UNIT", liftedAcc, curId}; };
+        if (v == "dequePopBack") { return ParseRes{strConcat{"dk_deque_pop_back(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId}; };
+        if (v == "dequePopFront") { return ParseRes{strConcat{"dk_deque_pop_front(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId}; };
+        if (v == "dequeLen") { return ParseRes{strConcat{"dk_deque_len(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId}; };
+        if (v == "dequeFree") { return ParseRes{strConcat{"dk_deque_free(", strConcat{argsCode, ")"}}, p, "UNIT", liftedAcc, curId}; };
+        if (v == "parseIntOk") { return ParseRes{strConcat{"dk_parse_int_ok(", strConcat{argsCode, ")"}}, p, "BOOL", liftedAcc, curId}; };
+        if (v == "parseFloatOk") { return ParseRes{strConcat{"dk_parse_float_ok(", strConcat{argsCode, ")"}}, p, "BOOL", liftedAcc, curId}; };
+        if (v == "parseBool") { return ParseRes{strConcat{"dk_parse_bool(", strConcat{argsCode, ")"}}, p, "BOOL", liftedAcc, curId}; };
+        if (v == "intToHex") { return ParseRes{strConcat{"dk_int_to_hex(", strConcat{argsCode, ")"}}, p, "STR", liftedAcc, curId}; };
+        if (v == "intToBin") { return ParseRes{strConcat{"dk_int_to_bin(", strConcat{argsCode, ")"}}, p, "STR", liftedAcc, curId}; };
+        if (v == "floatFmt") { return ParseRes{strConcat{"dk_float_fmt(", strConcat{argsCode, ")"}}, p, "STR", liftedAcc, curId}; };
+        if (v == "osLastErrno") { return ParseRes{"dk_os_last_errno()", p, "I64", liftedAcc, curId}; };
+        if (v == "osStrError") { return ParseRes{strConcat{"dk_os_strerror(", strConcat{argsCode, ")"}}, p, "STR", liftedAcc, curId}; };
+        if (v == "regexMatch") { return ParseRes{strConcat{"dk_regex_match(", strConcat{argsCode, ")"}}, p, "BOOL", liftedAcc, curId}; };
+        if (v == "regexFind") { return ParseRes{strConcat{"dk_regex_find(", strConcat{argsCode, ")"}}, p, "STR", liftedAcc, curId}; };
+        if (v == "regexReplace") { return ParseRes{strConcat{"dk_regex_replace(", strConcat{argsCode, ")"}}, p, "STR", liftedAcc, curId}; };
+        if (v == "copyFile") { return ParseRes{strConcat{"dk_fs_copy_file(", strConcat{argsCode, ")"}}, p, "BOOL", liftedAcc, curId}; };
+        if (v == "chmodFile") { return ParseRes{strConcat{"dk_fs_chmod(", strConcat{argsCode, ")"}}, p, "BOOL", liftedAcc, curId}; };
+        if (v == "symlinkCreate") { return ParseRes{strConcat{"dk_fs_symlink(", strConcat{argsCode, ")"}}, p, "BOOL", liftedAcc, curId}; };
+        if (v == "readLink") { return ParseRes{strConcat{"dk_fs_readlink(", strConcat{argsCode, ")"}}, p, "STR", liftedAcc, curId}; };
+        if (v == "canonicalPath") { return ParseRes{strConcat{"dk_fs_canonical_path(", strConcat{argsCode, ")"}}, p, "STR", liftedAcc, curId}; };
+        if (v == "fileMtimeMs") { return ParseRes{strConcat{"dk_fs_mtime_ms(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId}; };
+        if (v == "tempFile") { return ParseRes{strConcat{"dk_fs_temp_file(", strConcat{argsCode, ")"}}, p, "STR", liftedAcc, curId}; };
+        if (v == "hostname") { return ParseRes{"dk_sys_hostname()", p, "STR", liftedAcc, curId}; };
+        if (v == "uid") { return ParseRes{"dk_sys_uid()", p, "I64", liftedAcc, curId}; };
+        if (v == "gid") { return ParseRes{"dk_sys_gid()", p, "I64", liftedAcc, curId}; };
+        if (v == "envKeys") { return ParseRes{"dk_sys_env_keys()", p, "LIST_STR", liftedAcc, curId}; };
+        if (v == "memTotalBytes") { return ParseRes{"dk_sys_mem_total_bytes()", p, "I64", liftedAcc, curId}; };
+        if (v == "procSpawn") { return ParseRes{strConcat{"dk_proc_spawn(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId}; };
+        if (v == "procWait") { return ParseRes{strConcat{"dk_proc_wait(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId}; };
+        if (v == "procPoll") { return ParseRes{strConcat{"dk_proc_poll(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId}; };
+        if (v == "procKill") { return ParseRes{strConcat{"dk_proc_kill(", strConcat{argsCode, ")"}}, p, "BOOL", liftedAcc, curId}; };
+        if (v == "ptrRealloc") { return ParseRes{strConcat{"dk_mem_realloc(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId}; };
+        if (v == "ptrCompare") { return ParseRes{strConcat{"dk_mem_compare(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId}; };
+        if (v == "ptrSet") { return ParseRes{strConcat{"dk_mem_set(", strConcat{argsCode, ")"}}, p, "UNIT", liftedAcc, curId}; };
+        if (v == "ptrAllocAligned") { return ParseRes{strConcat{"dk_mem_alloc_aligned(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId}; };
+        if (v == "mmapAnon") { return ParseRes{strConcat{"dk_mem_mmap_anon(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId}; };
+        if (v == "munmapMem") { return ParseRes{strConcat{"dk_mem_munmap(", strConcat{argsCode, ")"}}, p, "BOOL", liftedAcc, curId}; };
+        if (v == "semNew") { return ParseRes{strConcat{"dk_sem_new(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId}; };
+        if (v == "semWait") { return ParseRes{strConcat{"dk_sem_wait(", strConcat{argsCode, ")"}}, p, "UNIT", liftedAcc, curId}; };
+        if (v == "semTryWait") { return ParseRes{strConcat{"dk_sem_try_wait(", strConcat{argsCode, ")"}}, p, "BOOL", liftedAcc, curId}; };
+        if (v == "semPost") { return ParseRes{strConcat{"dk_sem_post(", strConcat{argsCode, ")"}}, p, "UNIT", liftedAcc, curId}; };
+        if (v == "semFree") { return ParseRes{strConcat{"dk_sem_free(", strConcat{argsCode, ")"}}, p, "UNIT", liftedAcc, curId}; };
+        if (v == "cancelNew") { return ParseRes{"dk_cancel_new()", p, "I64", liftedAcc, curId}; };
+        if (v == "cancelTrigger") { return ParseRes{strConcat{"dk_cancel_trigger(", strConcat{argsCode, ")"}}, p, "UNIT", liftedAcc, curId}; };
+        if (v == "cancelIsCancelled") { return ParseRes{strConcat{"dk_cancel_is_cancelled(", strConcat{argsCode, ")"}}, p, "BOOL", liftedAcc, curId}; };
+        if (v == "cancelFree") { return ParseRes{strConcat{"dk_cancel_free(", strConcat{argsCode, ")"}}, p, "UNIT", liftedAcc, curId}; };
+        if (v == "tcpSetTimeoutMs") { return ParseRes{strConcat{"dk_net_tcp_set_timeout_ms(", strConcat{argsCode, ")"}}, p, "BOOL", liftedAcc, curId}; };
+        if (v == "sockPollRead") { return ParseRes{strConcat{"dk_net_sock_poll_read(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId}; };
+        if (v == "httpRequest") { return ParseRes{strConcat{"dk_net_http_request(", strConcat{argsCode, ")"}}, p, "STR", liftedAcc, curId}; };
+        if (v == "unixListen") { return ParseRes{strConcat{"dk_net_unix_listen(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId}; };
+        if (v == "unixAccept") { return ParseRes{strConcat{"dk_net_unix_accept(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId}; };
+        if (v == "unixConnect") { return ParseRes{strConcat{"dk_net_unix_connect(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId}; };
+        if (v == "base64Encode") { return ParseRes{strConcat{"dk_codec_base64_encode(", strConcat{argsCode, ")"}}, p, "STR", liftedAcc, curId}; };
+        if (v == "base64Decode") { return ParseRes{strConcat{"dk_codec_base64_decode(", strConcat{argsCode, ")"}}, p, "STR", liftedAcc, curId}; };
+        if (v == "hexEncode") { return ParseRes{strConcat{"dk_codec_hex_encode(", strConcat{argsCode, ")"}}, p, "STR", liftedAcc, curId}; };
+        if (v == "hexDecode") { return ParseRes{strConcat{"dk_codec_hex_decode(", strConcat{argsCode, ")"}}, p, "STR", liftedAcc, curId}; };
+        if (v == "urlEncode") { return ParseRes{strConcat{"dk_codec_url_encode(", strConcat{argsCode, ")"}}, p, "STR", liftedAcc, curId}; };
+        if (v == "urlDecode") { return ParseRes{strConcat{"dk_codec_url_decode(", strConcat{argsCode, ")"}}, p, "STR", liftedAcc, curId}; };
+        if (v == "jsonHasKey") { return ParseRes{strConcat{"dk_json_has_key(", strConcat{argsCode, ")"}}, p, "BOOL", liftedAcc, curId}; };
+        if (v == "jsonGetStr") { return ParseRes{strConcat{"dk_json_get_str(", strConcat{argsCode, ")"}}, p, "STR", liftedAcc, curId}; };
+        if (v == "jsonGetInt") { return ParseRes{strConcat{"dk_json_get_int(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId}; };
+        if (v == "jsonGetBool") { return ParseRes{strConcat{"dk_json_get_bool(", strConcat{argsCode, ")"}}, p, "BOOL", liftedAcc, curId}; };
+        if (v == "jsonEscape") { return ParseRes{strConcat{"dk_json_escape(", strConcat{argsCode, ")"}}, p, "STR", liftedAcc, curId}; };
+        if (v == "csvParseLine") { return ParseRes{strConcat{"dk_csv_parse_line(", strConcat{argsCode, ")"}}, p, "LIST_STR", liftedAcc, curId}; };
+        if (v == "csvFormatLine") { return ParseRes{strConcat{"dk_csv_format_line(", strConcat{argsCode, ")"}}, p, "STR", liftedAcc, curId}; };
+        if (v == "secureRandomBytes") { return ParseRes{strConcat{"dk_random_bytes_hex(", strConcat{argsCode, ")"}}, p, "STR", liftedAcc, curId}; };
+        if (v == "secureRandomInt") { return ParseRes{"dk_random_secure_int()", p, "I64", liftedAcc, curId}; };
+        if (v == "tlsAvailable") { return ParseRes{"dk_tls_available()", p, "BOOL", liftedAcc, curId}; };
+        if (v == "tlsConnect") { return ParseRes{strConcat{"dk_tls_connect(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId}; };
+        if (v == "tlsSend") { return ParseRes{strConcat{"dk_tls_send(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId}; };
+        if (v == "tlsRecv") { return ParseRes{strConcat{"dk_tls_recv(", strConcat{argsCode, ")"}}, p, "STR", liftedAcc, curId}; };
+        if (v == "tlsClose") { return ParseRes{strConcat{"dk_tls_close(", strConcat{argsCode, ")"}}, p, "UNIT", liftedAcc, curId}; };
+        if (v == "httpsGet") { return ParseRes{strConcat{"dk_tls_https_get(", strConcat{argsCode, ")"}}, p, "STR", liftedAcc, curId}; };
+        if (v == "crc32") { return ParseRes{strConcat{"dk_compress_crc32(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId}; };
+        if (v == "rleCompress") { return ParseRes{strConcat{"dk_compress_rle_encode(", strConcat{argsCode, ")"}}, p, "STR", liftedAcc, curId}; };
+        if (v == "rleDecompress") { return ParseRes{strConcat{"dk_compress_rle_decode(", strConcat{argsCode, ")"}}, p, "STR", liftedAcc, curId}; };
+        if (v == "zlibAvailable") { return ParseRes{"dk_compress_zlib_available()", p, "BOOL", liftedAcc, curId}; };
+        if (v == "zlibCompress") { return ParseRes{strConcat{"dk_compress_zlib_compress(", strConcat{argsCode, ")"}}, p, "STR", liftedAcc, curId}; };
+        if (v == "zlibDecompress") { return ParseRes{strConcat{"dk_compress_zlib_decompress(", strConcat{argsCode, ")"}}, p, "STR", liftedAcc, curId}; };
+        if (v == "tarCreate") { return ParseRes{strConcat{"dk_archive_tar_create(", strConcat{argsCode, ")"}}, p, "BOOL", liftedAcc, curId}; };
+        if (v == "tarList") { return ParseRes{strConcat{"dk_archive_tar_list(", strConcat{argsCode, ")"}}, p, "LIST_STR", liftedAcc, curId}; };
+        if (v == "tarExtract") { return ParseRes{strConcat{"dk_archive_tar_extract(", strConcat{argsCode, ")"}}, p, "BOOL", liftedAcc, curId}; };
+        if (v == "tomlHasKey") { return ParseRes{strConcat{"dk_toml_has_key(", strConcat{argsCode, ")"}}, p, "BOOL", liftedAcc, curId}; };
+        if (v == "tomlGetStr") { return ParseRes{strConcat{"dk_toml_get_str(", strConcat{argsCode, ")"}}, p, "STR", liftedAcc, curId}; };
+        if (v == "tomlGetInt") { return ParseRes{strConcat{"dk_toml_get_int(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId}; };
+        if (v == "tomlGetBool") { return ParseRes{strConcat{"dk_toml_get_bool(", strConcat{argsCode, ")"}}, p, "BOOL", liftedAcc, curId}; };
+        if (v == "xmlGetText") { return ParseRes{strConcat{"dk_xml_get_text(", strConcat{argsCode, ")"}}, p, "STR", liftedAcc, curId}; };
+        if (v == "xmlGetAttr") { return ParseRes{strConcat{"dk_xml_get_attr(", strConcat{argsCode, ")"}}, p, "STR", liftedAcc, curId}; };
+        if (v == "xmlEscape") { return ParseRes{strConcat{"dk_xml_escape(", strConcat{argsCode, ")"}}, p, "STR", liftedAcc, curId}; };
+        if (v == "urlScheme") { return ParseRes{strConcat{"dk_url_scheme(", strConcat{argsCode, ")"}}, p, "STR", liftedAcc, curId}; };
+        if (v == "urlHost") { return ParseRes{strConcat{"dk_url_host(", strConcat{argsCode, ")"}}, p, "STR", liftedAcc, curId}; };
+        if (v == "urlPort") { return ParseRes{strConcat{"dk_url_port(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId}; };
+        if (v == "urlPath") { return ParseRes{strConcat{"dk_url_path(", strConcat{argsCode, ")"}}, p, "STR", liftedAcc, curId}; };
+        if (v == "urlQuery") { return ParseRes{strConcat{"dk_url_query(", strConcat{argsCode, ")"}}, p, "STR", liftedAcc, curId}; };
+        if (v == "guiWidth") { return ParseRes{strConcat{"dk_gui_width(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId}; };
+        if (v == "guiHeight") { return ParseRes{strConcat{"dk_gui_height(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId}; };
+        if (v == "guiResize") { return ParseRes{strConcat{"dk_gui_resize(", strConcat{argsCode, ")"}}, p, "BOOL", liftedAcc, curId}; };
+        if (v == "guiDrawText") { return ParseRes{strConcat{"dk_gui_draw_text(", strConcat{argsCode, ")"}}, p, "UNIT", liftedAcc, curId}; };
+        if (v == "guiSaveBmp") { return ParseRes{strConcat{"dk_gui_save_bmp(", strConcat{argsCode, ")"}}, p, "BOOL", liftedAcc, curId}; };
+        if (v == "guiLoadPpm") { return ParseRes{strConcat{"dk_gui_load_ppm(", strConcat{argsCode, ")"}}, p, "BOOL", liftedAcc, curId}; };
+        if (v == "audioNew") { return ParseRes{strConcat{"dk_audio_new(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId}; };
+        if (v == "audioSetSample") { return ParseRes{strConcat{"dk_audio_set_sample(", strConcat{argsCode, ")"}}, p, "UNIT", liftedAcc, curId}; };
+        if (v == "audioGetSample") { return ParseRes{strConcat{"dk_audio_get_sample(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId}; };
+        if (v == "audioGenSine") { return ParseRes{strConcat{"dk_audio_gen_sine(", strConcat{argsCode, ")"}}, p, "UNIT", liftedAcc, curId}; };
+        if (v == "audioSaveWav") { return ParseRes{strConcat{"dk_audio_save_wav(", strConcat{argsCode, ")"}}, p, "BOOL", liftedAcc, curId}; };
+        if (v == "audioFree") { return ParseRes{strConcat{"dk_audio_free(", strConcat{argsCode, ")"}}, p, "UNIT", liftedAcc, curId}; };
+        if (v == "arenaFree") { return ParseRes{strConcat{"dk_arena_free(", strConcat{argsCode, ")"}}, p, "UNIT", liftedAcc, curId}; };
+        if (v == "listZerosInt") {
+          return ParseRes{strConcat{"dk_list_i64_zeros(", strConcat{argsCode, ")"}}, p, "LIST_I64", liftedAcc, curId};
+        };
+        if (v == "listZerosF64" || v == "listZerosFloat") {
+          return ParseRes{strConcat{"dk_list_f64_zeros(", strConcat{argsCode, ")"}}, p, "LIST_F64", liftedAcc, curId};
+        };
+        if (v == "listSetInt") {
+          return ParseRes{strConcat{"dk_list_i64_set(", strConcat{argsCode, ")"}}, p, "UNIT", liftedAcc, curId};
+        };
+        if (v == "listSetF64") {
+          return ParseRes{strConcat{"dk_list_f64_set(", strConcat{argsCode, ")"}}, p, "UNIT", liftedAcc, curId};
+        };
+        if (v == "listSetStr") {
+          return ParseRes{strConcat{"dk_list_str_set(", strConcat{argsCode, ")"}}, p, "UNIT", liftedAcc, curId};
+        };
+        if (v == "listFreeInt") {
+          return ParseRes{strConcat{"dk_list_i64_free(", strConcat{argsCode, ")"}}, p, "UNIT", liftedAcc, curId};
+        };
+        if (v == "listFreeF64") {
+          return ParseRes{strConcat{"dk_list_f64_free(", strConcat{argsCode, ")"}}, p, "UNIT", liftedAcc, curId};
+        };
+        if (v == "listFreeStr") {
+          return ParseRes{strConcat{"dk_list_str_free(", strConcat{argsCode, ")"}}, p, "UNIT", liftedAcc, curId};
+        };
+        if (v == "intToFloat") {
+          return ParseRes{strConcat{"dk_int_to_f64(", strConcat{argsCode, ")"}}, p, "F64", liftedAcc, curId};
+        };
+        if (v == "floatToInt") {
+          return ParseRes{strConcat{"dk_f64_to_int(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId};
+        };
+        if (v == "strToFloat") {
+          return ParseRes{strConcat{"dk_str_to_f64(", strConcat{argsCode, ")"}}, p, "F64", liftedAcc, curId};
+        };
+        if (v == "floatBitsToInt") {
+          return ParseRes{strConcat{"dk_f64_bits_to_i64(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId};
+        };
+        if (v == "intBitsToFloat") {
+          return ParseRes{strConcat{"dk_i64_bits_to_f64(", strConcat{argsCode, ")"}}, p, "F64", liftedAcc, curId};
+        };
+        if (v == "mathSqrt") { return ParseRes{strConcat{"dk_math_sqrt(", strConcat{argsCode, ")"}}, p, "F64", liftedAcc, curId}; };
+        if (v == "mathFma") { return ParseRes{strConcat{"dk_math_fma(", strConcat{argsCode, ")"}}, p, "F64", liftedAcc, curId}; };
+        if (v == "mathAbs") { return ParseRes{strConcat{"dk_math_abs(", strConcat{argsCode, ")"}}, p, "F64", liftedAcc, curId}; };
+        if (v == "mathSin") { return ParseRes{strConcat{"dk_math_sin(", strConcat{argsCode, ")"}}, p, "F64", liftedAcc, curId}; };
+        if (v == "mathCos") { return ParseRes{strConcat{"dk_math_cos(", strConcat{argsCode, ")"}}, p, "F64", liftedAcc, curId}; };
+        if (v == "mathTan") { return ParseRes{strConcat{"dk_math_tan(", strConcat{argsCode, ")"}}, p, "F64", liftedAcc, curId}; };
+        if (v == "mathExp") { return ParseRes{strConcat{"dk_math_exp(", strConcat{argsCode, ")"}}, p, "F64", liftedAcc, curId}; };
+        if (v == "mathLog") { return ParseRes{strConcat{"dk_math_log(", strConcat{argsCode, ")"}}, p, "F64", liftedAcc, curId}; };
+        if (v == "mathPow") { return ParseRes{strConcat{"dk_math_pow(", strConcat{argsCode, ")"}}, p, "F64", liftedAcc, curId}; };
+        if (v == "mathFloor") { return ParseRes{strConcat{"dk_math_floor(", strConcat{argsCode, ")"}}, p, "F64", liftedAcc, curId}; };
+        if (v == "mathCeil") { return ParseRes{strConcat{"dk_math_ceil(", strConcat{argsCode, ")"}}, p, "F64", liftedAcc, curId}; };
+        if (v == "mathAtan2") { return ParseRes{strConcat{"dk_math_atan2(", strConcat{argsCode, ")"}}, p, "F64", liftedAcc, curId}; };
+        if (v == "gpuBufAllocF64") {
+          return ParseRes{strConcat{"dk_gpu_buf_alloc_f64(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId};
+        };
+        if (v == "gpuBufLenF64") {
+          return ParseRes{strConcat{"dk_gpu_buf_len_f64(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId};
+        };
+        if (v == "gpuBufUploadF64") {
+          return ParseRes{strConcat{"dk_gpu_buf_upload_f64(", strConcat{argsCode, ")"}}, p, "UNIT", liftedAcc, curId};
+        };
+        if (v == "gpuBufDownloadF64") {
+          return ParseRes{strConcat{"dk_gpu_buf_download_f64(", strConcat{argsCode, ")"}}, p, "LIST_F64", liftedAcc, curId};
+        };
+        if (v == "gpuBufFreeF64") {
+          return ParseRes{strConcat{"dk_gpu_buf_free_f64(", strConcat{argsCode, ")"}}, p, "UNIT", liftedAcc, curId};
+        };
+        if (v == "gpuDispatch1dF64") {
+          return ParseRes{strConcat{"dk_gpu_dispatch_1d_f64(", strConcat{argsCode, ")"}}, p, "UNIT", liftedAcc, curId};
+        };
+        if (v == "gpuDispatch2in1dF64") {
+          return ParseRes{strConcat{"dk_gpu_dispatch_2in_1d_f64(", strConcat{argsCode, ")"}}, p, "UNIT", liftedAcc, curId};
+        };
+        if (v == "args") {
+          return ParseRes{"dk_sys_args()", p, "LIST_STR", liftedAcc, curId};
+        };
+        if (v == "pathJoin") {
+          return ParseRes{strConcat{"dk_sys_path_join(", strConcat{argsCode, ")"}}, p, "STR", liftedAcc, curId};
+        };
+        if (v == "pathDirname") {
+          return ParseRes{strConcat{"dk_sys_path_dirname(", strConcat{argsCode, ")"}}, p, "STR", liftedAcc, curId};
+        };
+        if (v == "pathBasename") {
+          return ParseRes{strConcat{"dk_sys_path_basename(", strConcat{argsCode, ")"}}, p, "STR", liftedAcc, curId};
+        };
+        if (v == "pathExt") {
+          return ParseRes{strConcat{"dk_sys_path_ext(", strConcat{argsCode, ")"}}, p, "STR", liftedAcc, curId};
+        };
+        if (v == "readFile") {
+          return ParseRes{strConcat{"dk_io_read_file(", strConcat{argsCode, ")"}}, p, "STR", liftedAcc, curId};
+        };
+        if (v == "writeFile") {
+          return ParseRes{strConcat{"dk_io_write_file(", strConcat{argsCode, ")"}}, p, "UNIT", liftedAcc, curId};
+        };
+        if (v == "fileExists") {
+          return ParseRes{strConcat{"dk_io_file_exists(", strConcat{argsCode, ")"}}, p, "BOOL", liftedAcc, curId};
+        };
+        if (v == "sha256") {
+          return ParseRes{strConcat{"dk_io_sha256(", strConcat{argsCode, ")"}}, p, "STR", liftedAcc, curId};
+        };
+        if (v == "strConcat") {
+          return ParseRes{strConcat{"dk_str_concat(", strConcat{argsCode, ")"}}, p, "STR", liftedAcc, curId};
+        };
+        if (v == "strLen") {
+          return ParseRes{strConcat{"dk_str_len(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId};
+        };
+        if (v == "strSlice") {
+          return ParseRes{strConcat{"dk_str_slice(", strConcat{argsCode, ")"}}, p, "STR", liftedAcc, curId};
+        };
+        if (v == "strCharAt") {
+          return ParseRes{strConcat{"dk_str_char_at(", strConcat{argsCode, ")"}}, p, "STR", liftedAcc, curId};
+        };
+        if (v == "strIndexOf") {
+          return ParseRes{strConcat{"dk_str_index_of(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId};
+        };
+        if (v == "strStartsWith") {
+          return ParseRes{strConcat{"dk_str_starts_with(", strConcat{argsCode, ")"}}, p, "BOOL", liftedAcc, curId};
+        };
+        if (v == "strEndsWith") {
+          return ParseRes{strConcat{"dk_str_ends_with(", strConcat{argsCode, ")"}}, p, "BOOL", liftedAcc, curId};
+        };
+        if (v == "strTrim") {
+          return ParseRes{strConcat{"dk_str_trim(", strConcat{argsCode, ")"}}, p, "STR", liftedAcc, curId};
+        };
+        if (v == "strReplace") {
+          return ParseRes{strConcat{"dk_str_replace(", strConcat{argsCode, ")"}}, p, "STR", liftedAcc, curId};
+        };
+        if (v == "intToStr") {
+          return ParseRes{strConcat{"dk_int_to_str(", strConcat{argsCode, ")"}}, p, "STR", liftedAcc, curId};
+        };
+        if (v == "strToInt") {
+          return ParseRes{strConcat{"dk_str_to_int(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId};
+        };
+        if (v == "floatToStr") {
+          return ParseRes{strConcat{"dk_float_to_str(", strConcat{argsCode, ")"}}, p, "STR", liftedAcc, curId};
+        };
+        if (v == "listEmptyStr") {
+          return ParseRes{"dk_list_str_empty()", p, "LIST_STR", liftedAcc, curId};
+        };
+        if (v == "listEmptyInt") {
+          return ParseRes{"dk_list_i64_empty()", p, "LIST_I64", liftedAcc, curId};
+        };
+        if (v == "listEmptyF64" || v == "listEmptyFloat") {
+          return ParseRes{"dk_list_f64_empty()", p, "LIST_F64", liftedAcc, curId};
+        };
+        if (v == "listLen") {
+          if (firstArgTy == "LIST_I64") {
+            return ParseRes{strConcat{"dk_list_i64_len(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId};
+          };
+          if (firstArgTy == "LIST_F64") {
+            return ParseRes{strConcat{"dk_list_f64_len(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId};
+          };
+          if (firstArgTy == "LIST_F32") {
+            return ParseRes{strConcat{"dk_list_f32_len(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId};
+          };
+          if (firstArgTy == "LIST_U8") {
+            return ParseRes{strConcat{"dk_list_u8_len(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId};
+          };
+          return ParseRes{strConcat{"dk_list_str_len(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId};
+        };
+        if (v == "listGet") {
+          if (firstArgTy == "LIST_I64") {
+            return ParseRes{strConcat{"dk_list_i64_get(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId};
+          };
+          if (firstArgTy == "LIST_F64") {
+            return ParseRes{strConcat{"dk_list_f64_get(", strConcat{argsCode, ")"}}, p, "F64", liftedAcc, curId};
+          };
+          if (firstArgTy == "LIST_F32") {
+            return ParseRes{strConcat{"dk_list_f32_get(", strConcat{argsCode, ")"}}, p, "F32", liftedAcc, curId};
+          };
+          if (firstArgTy == "LIST_U8") {
+            return ParseRes{strConcat{"dk_list_u8_get(", strConcat{argsCode, ")"}}, p, "U8", liftedAcc, curId};
+          };
+          return ParseRes{strConcat{"dk_list_str_get(", strConcat{argsCode, ")"}}, p, "STR", liftedAcc, curId};
+        };
+        if (v == "listPush") {
+          if (firstArgTy == "LIST_I64") {
+            return ParseRes{strConcat{"dk_list_i64_push(", strConcat{argsCode, ")"}}, p, "LIST_I64", liftedAcc, curId};
+          };
+          if (firstArgTy == "LIST_F64") {
+            return ParseRes{strConcat{"dk_list_f64_push(", strConcat{argsCode, ")"}}, p, "LIST_F64", liftedAcc, curId};
+          };
+          if (firstArgTy == "LIST_F32") {
+            return ParseRes{strConcat{"dk_list_f32_push(", strConcat{argsCode, ")"}}, p, "LIST_F32", liftedAcc, curId};
+          };
+          if (firstArgTy == "LIST_U8") {
+            return ParseRes{strConcat{"dk_list_u8_push(", strConcat{argsCode, ")"}}, p, "LIST_U8", liftedAcc, curId};
+          };
+          return ParseRes{strConcat{"dk_list_str_push(", strConcat{argsCode, ")"}}, p, "LIST_STR", liftedAcc, curId};
+        };
+        if (v == "listConcat") {
+          if (firstArgTy == "LIST_I64") {
+            return ParseRes{strConcat{"dk_list_i64_concat(", strConcat{argsCode, ")"}}, p, "LIST_I64", liftedAcc, curId};
+          };
+          if (firstArgTy == "LIST_F64") {
+            return ParseRes{strConcat{"dk_list_f64_concat(", strConcat{argsCode, ")"}}, p, "LIST_F64", liftedAcc, curId};
+          };
+          return ParseRes{strConcat{"dk_list_str_concat(", strConcat{argsCode, ")"}}, p, "LIST_STR", liftedAcc, curId};
+        };
+
+        // Context constructor
+        if (lookupSymRaw{syms, strConcat{"@ctx:", v}} == "YES") {
+          if (argCount == 0) {
+            return ParseRes{strConcat{"(dk_ctx_", strConcat{v, "){ 0 }"}}, p, symTag, liftedAcc, curId};
+          };
+          return ParseRes{strConcat{"(dk_ctx_", strConcat{v, strConcat{"){", strConcat{argsCode, "}"}}}}, p, symTag, liftedAcc, curId};
+        };
+
+        // Closure indirect call: `((retC(*)(void*, T1, ...))((v).fn))((v).env, args...)`
+        if (strStartsWith{symTag, "FN:"} && lookupSymRaw{syms, strConcat{"@local:", v}} == "YES") {
+          rTag := fnRetTag{symTag};
+          rC := tagToCType{rTag};
+          pList := splitCsv{fnParamsCsv{symTag}};
+          mut sigTypes := "void*";
+          mut pi : Int := 0;
+          while (pi < listLen{pList}) {
+            sigTypes <- strConcat{sigTypes, strConcat{", ", tagToCType{listGet{pList, pi}}}};
+            pi <- pi + 1;
+          };
+          mut callArgs := strConcat{"(", strConcat{v, ").env"}};
+          if (argCount > 0) {
+            callArgs <- strConcat{callArgs, strConcat{", ", argsCode}};
+          };
+          callC := strConcat{"((", strConcat{rC, strConcat{"(*)(", strConcat{sigTypes, strConcat{"))((", strConcat{v, strConcat{").fn))(", strConcat{callArgs, ")"}}}}}}}};
+          return ParseRes{callC, p, rTag, liftedAcc, curId};
+        };
+
+        if (lookupSymRaw{syms, strConcat{"@extern:", v}} == "YES") {
+          return ParseRes{strConcat{v, strConcat{"(", strConcat{argsCode, ")"}}}, p, symTag, liftedAcc, curId};
+        };
+        return ParseRes{strConcat{"dk_fn_", strConcat{v, strConcat{"(", strConcat{argsCode, ")"}}}}, p, symTag, liftedAcc, curId};
+      };
+
+      // Pattern-bound alias substitution (for `when` destructuring)
+      aliasC := lookupSymRaw{syms, strConcat{"@alias:", v}};
+      if (strLen{aliasC} > 0) {
+        return ParseRes{aliasC, pos + 1, lookupSym{syms, v}, "", nextId};
+      };
+
+      // Bare unit Context value (e.g. `Red` as an expression)
+      if (lookupSymRaw{syms, strConcat{"@ctx:", v}} == "YES") {
+        return ParseRes{strConcat{"(dk_ctx_", strConcat{v, "){ 0 }"}}, pos + 1, strConcat{"CTX:", v}, "", nextId};
+      };
+
+      // Top-level named function used as a first-class closure value
+      if (strLen{lookupSymRaw{syms, strConcat{"@fn_ret:", v}}} > 0 && lookupSymRaw{syms, strConcat{"@local:", v}} != "YES") {
+        pList := splitCsv{lookupSymRaw{syms, strConcat{"@fn_params:", v}}};
+        rTag := lookupSymRaw{syms, strConcat{"@fn_ret:", v}};
+        rC := tagToCType{rTag};
+        wId := intToStr{nextId};
+        mut wParams := "void* _dk_env";
+        mut wArgs := "";
+        mut pi : Int := 0;
+        while (pi < listLen{pList}) {
+          aname := strConcat{"_a", intToStr{pi}};
+          wParams <- strConcat{wParams, strConcat{", ", strConcat{tagToCType{listGet{pList, pi}}, strConcat{" ", aname}}}};
+          if (pi == 0) { wArgs <- aname; }
+          else { wArgs <- strConcat{wArgs, strConcat{", ", aname}}; };
+          pi <- pi + 1;
+        };
+        retKw := "return ";
+        wFn := strConcat{"static ", strConcat{rC, strConcat{" dk_wrap_", strConcat{wId, strConcat{"(", strConcat{wParams, strConcat{") { (void)_dk_env; ", strConcat{retKw, strConcat{"dk_fn_", strConcat{v, strConcat{"(", strConcat{wArgs, "); }\n\n"}}}}}}}}}}}};
+        fnTag := strConcat{"FN:", strConcat{lookupSymRaw{syms, strConcat{"@fn_params:", v}}, strConcat{"->", rTag}}};
+        return ParseRes{strConcat{"(dk_closure_t){ (void*)dk_wrap_", strConcat{wId, ", NULL }"}}, pos + 1, fnTag, wFn, nextId + 1};
+      };
+
+      vty := lookupSym{syms, v};
+      if (strStartsWith{vty, "MUTREF:"} && !strStartsWith{expected, "MUTREF:"} && tokAt{toks, pos + 1} != "OP:.") {
+        return ParseRes{strConcat{"(*", strConcat{v, ")"}}, pos + 1, strSlice{vty, 7, strLen{vty}}, "", nextId};
+      };
+      return ParseRes{v, pos + 1, vty, "", nextId};
+    };
+
+    return ParseRes{"0", pos + 1, "I64", "", nextId};
+  };
+
+  parsePrimary : (toks : List<String>, pos : Int, syms : String, expected : String, nextId : Int) -> ParseRes := {
+    mut res := parsePrimaryAtom{toks, pos, syms, expected, nextId};
+    while (tokAt{toks, res.pos} == "OP:." || tokAt{toks, res.pos} == "OP:[") {
+      if (tokAt{toks, res.pos} == "OP:.") {
+        fieldName := tokVal{tokAt{toks, res.pos + 1}};
+        mut fieldTy := "I64";
+        mut sep := ").";
+        mut baseTy := res.ty;
+        if (strStartsWith{baseTy, "MUTREF:"}) {
+          baseTy <- strSlice{baseTy, 7, strLen{baseTy}};
+          sep <- ")->";
+        };
+        if (strStartsWith{baseTy, "CTX:"}) {
+          ctxName := strSlice{baseTy, 4, strLen{baseTy}};
+          fieldTy <- lookupSym{syms, strConcat{ctxName, strConcat{".", fieldName}}};
+        };
+        code := strConcat{"(", strConcat{res.code, strConcat{sep, fieldName}}};
+        res <- ParseRes{code, res.pos + 2, fieldTy, res.lifted, res.nextId};
+      } else {
+        idxE := parseOr{toks, res.pos + 1, syms, "I64", res.nextId};
+        mut nextP : Int := idxE.pos;
+        if (tokAt{toks, nextP} == "OP:]") { nextP <- nextP + 1; };
+        allL := strConcat{res.lifted, idxE.lifted};
+        if (res.ty == "LIST_F64") {
+          code := strConcat{"dk_list_f64_get(", strConcat{res.code, strConcat{", ", strConcat{idxE.code, ")"}}}};
+          res <- ParseRes{code, nextP, "F64", allL, idxE.nextId};
+        } else if (res.ty == "LIST_F32") {
+          code := strConcat{"dk_list_f32_get(", strConcat{res.code, strConcat{", ", strConcat{idxE.code, ")"}}}};
+          res <- ParseRes{code, nextP, "F32", allL, idxE.nextId};
+        } else if (res.ty == "LIST_U8") {
+          code := strConcat{"dk_list_u8_get(", strConcat{res.code, strConcat{", ", strConcat{idxE.code, ")"}}}};
+          res <- ParseRes{code, nextP, "U8", allL, idxE.nextId};
+        } else if (res.ty == "LIST_STR") {
+          code := strConcat{"dk_list_str_get(", strConcat{res.code, strConcat{", ", strConcat{idxE.code, ")"}}}};
+          res <- ParseRes{code, nextP, "STR", allL, idxE.nextId};
+        } else {
+          code := strConcat{"dk_list_i64_get(", strConcat{res.code, strConcat{", ", strConcat{idxE.code, ")"}}}};
+          res <- ParseRes{code, nextP, "I64", allL, idxE.nextId};
+        };
+      };
+    };
+    return res;
+  };
+
+  parseUnary : (toks : List<String>, pos : Int, syms : String, expected : String, nextId : Int) -> ParseRes := {
+    t := tokAt{toks, pos};
+    if (t == "OP:-") {
+      r := parseUnary{toks, pos + 1, syms, expected, nextId};
+      return ParseRes{strConcat{"(-", strConcat{r.code, ")"}}, r.pos, r.ty, r.lifted, r.nextId};
+    };
+    if (t == "OP:~") {
+      r := parseUnary{toks, pos + 1, syms, "I64", nextId};
+      return ParseRes{strConcat{"(~", strConcat{r.code, ")"}}, r.pos, "I64", r.lifted, r.nextId};
+    };
+    if (t == "OP:!") {
+      r := parseUnary{toks, pos + 1, syms, "BOOL", nextId};
+      return ParseRes{strConcat{"(!", strConcat{r.code, ")"}}, r.pos, "BOOL", r.lifted, r.nextId};
+    };
+    return parsePrimary{toks, pos, syms, expected, nextId};
+  };
+
+  parseMul : (toks : List<String>, pos : Int, syms : String, expected : String, nextId : Int) -> ParseRes := {
+    mut left := parseUnary{toks, pos, syms, expected, nextId};
+    while (tokAt{toks, left.pos} == "OP:*" || tokAt{toks, left.pos} == "OP:/" || tokAt{toks, left.pos} == "OP:%") {
+      op := tokVal{tokAt{toks, left.pos}};
+      right := parseUnary{toks, left.pos + 1, syms, "", left.nextId};
+      ovKey := strConcat{"@op:", strConcat{op, strConcat{":", strConcat{left.ty, strConcat{":", right.ty}}}}};
+      ovFn := lookupSymRaw{syms, ovKey};
+      if (strLen{ovFn} > 0) {
+        retTy := lookupSym{syms, ovFn};
+        code := strConcat{"dk_fn_", strConcat{ovFn, strConcat{"(", strConcat{left.code, strConcat{", ", strConcat{right.code, ")"}}}}}};
+        left <- ParseRes{code, right.pos, retTy, strConcat{left.lifted, right.lifted}, right.nextId};
+      } else {
+        code := strConcat{"(", strConcat{left.code, strConcat{" ", strConcat{op, strConcat{" ", strConcat{right.code, ")"}}}}}};
+        left <- ParseRes{code, right.pos, left.ty, strConcat{left.lifted, right.lifted}, right.nextId};
+      };
+    };
+    return left;
+  };
+
+  parseAdd : (toks : List<String>, pos : Int, syms : String, expected : String, nextId : Int) -> ParseRes := {
+    mut left := parseMul{toks, pos, syms, expected, nextId};
+    while (tokAt{toks, left.pos} == "OP:+" || tokAt{toks, left.pos} == "OP:-") {
+      op := tokVal{tokAt{toks, left.pos}};
+      right := parseMul{toks, left.pos + 1, syms, "", left.nextId};
+      ovKey := strConcat{"@op:", strConcat{op, strConcat{":", strConcat{left.ty, strConcat{":", right.ty}}}}};
+      ovFn := lookupSymRaw{syms, ovKey};
+      if (strLen{ovFn} > 0) {
+        retTy := lookupSym{syms, ovFn};
+        code := strConcat{"dk_fn_", strConcat{ovFn, strConcat{"(", strConcat{left.code, strConcat{", ", strConcat{right.code, ")"}}}}}};
+        left <- ParseRes{code, right.pos, retTy, strConcat{left.lifted, right.lifted}, right.nextId};
+      } else {
+        code := strConcat{"(", strConcat{left.code, strConcat{" ", strConcat{op, strConcat{" ", strConcat{right.code, ")"}}}}}};
+        left <- ParseRes{code, right.pos, left.ty, strConcat{left.lifted, right.lifted}, right.nextId};
+      };
+    };
+    return left;
+  };
+
+  parseShift : (toks : List<String>, pos : Int, syms : String, expected : String, nextId : Int) -> ParseRes := {
+    mut left := parseAdd{toks, pos, syms, expected, nextId};
+    while (tokAt{toks, left.pos} == "OP:<<" || tokAt{toks, left.pos} == "OP:>>") {
+      op := tokVal{tokAt{toks, left.pos}};
+      right := parseAdd{toks, left.pos + 1, syms, "I64", left.nextId};
+      code := strConcat{"(", strConcat{left.code, strConcat{" ", strConcat{op, strConcat{" ", strConcat{right.code, ")"}}}}}};
+      left <- ParseRes{code, right.pos, "I64", strConcat{left.lifted, right.lifted}, right.nextId};
+    };
+    return left;
+  };
+
+  parseRel : (toks : List<String>, pos : Int, syms : String, expected : String, nextId : Int) -> ParseRes := {
+    mut left := parseShift{toks, pos, syms, expected, nextId};
+    while (tokAt{toks, left.pos} == "OP:<" || tokAt{toks, left.pos} == "OP:<=" ||
+           tokAt{toks, left.pos} == "OP:>" || tokAt{toks, left.pos} == "OP:>=") {
+      op := tokVal{tokAt{toks, left.pos}};
+      right := parseShift{toks, left.pos + 1, syms, left.ty, left.nextId};
+      code := strConcat{"(", strConcat{left.code, strConcat{" ", strConcat{op, strConcat{" ", strConcat{right.code, ")"}}}}}};
+      left <- ParseRes{code, right.pos, "BOOL", strConcat{left.lifted, right.lifted}, right.nextId};
+    };
+    return left;
+  };
+
+  parseEq : (toks : List<String>, pos : Int, syms : String, expected : String, nextId : Int) -> ParseRes := {
+    mut left := parseRel{toks, pos, syms, expected, nextId};
+    while (tokAt{toks, left.pos} == "OP:==" || tokAt{toks, left.pos} == "OP:!=") {
+      op := tokVal{tokAt{toks, left.pos}};
+      right := parseRel{toks, left.pos + 1, syms, left.ty, left.nextId};
+      allL := strConcat{left.lifted, right.lifted};
+      if (left.ty == "STR") {
+        eqCall := strConcat{"dk_str_eq(", strConcat{left.code, strConcat{", ", strConcat{right.code, ")"}}}};
+        if (op == "!=") {
+          left <- ParseRes{strConcat{"(!", strConcat{eqCall, ")"}}, right.pos, "BOOL", allL, right.nextId};
+        } else {
+          left <- ParseRes{eqCall, right.pos, "BOOL", allL, right.nextId};
+        };
+      } else {
+        code := strConcat{"(", strConcat{left.code, strConcat{" ", strConcat{op, strConcat{" ", strConcat{right.code, ")"}}}}}};
+        left <- ParseRes{code, right.pos, "BOOL", allL, right.nextId};
+      };
+    };
+    return left;
+  };
+
+  parseBit : (toks : List<String>, pos : Int, syms : String, expected : String, nextId : Int) -> ParseRes := {
+    mut left := parseEq{toks, pos, syms, expected, nextId};
+    while (tokAt{toks, left.pos} == "OP:&" || tokAt{toks, left.pos} == "OP:^" || tokAt{toks, left.pos} == "OP:|") {
+      op := tokVal{tokAt{toks, left.pos}};
+      right := parseEq{toks, left.pos + 1, syms, "I64", left.nextId};
+      code := strConcat{"(", strConcat{left.code, strConcat{" ", strConcat{op, strConcat{" ", strConcat{right.code, ")"}}}}}};
+      left <- ParseRes{code, right.pos, "I64", strConcat{left.lifted, right.lifted}, right.nextId};
+    };
+    return left;
+  };
+
+  parseAnd : (toks : List<String>, pos : Int, syms : String, expected : String, nextId : Int) -> ParseRes := {
+    mut left := parseBit{toks, pos, syms, expected, nextId};
+    while (tokAt{toks, left.pos} == "OP:&&") {
+      right := parseBit{toks, left.pos + 1, syms, "BOOL", left.nextId};
+      code := strConcat{"(", strConcat{left.code, strConcat{" && ", strConcat{right.code, ")"}}}};
+      left <- ParseRes{code, right.pos, "BOOL", strConcat{left.lifted, right.lifted}, right.nextId};
+    };
+    return left;
+  };
+
+  parseOr : (toks : List<String>, pos : Int, syms : String, expected : String, nextId : Int) -> ParseRes := {
+    mut left := parseAnd{toks, pos, syms, expected, nextId};
+    while (tokAt{toks, left.pos} == "OP:||") {
+      right := parseAnd{toks, left.pos + 1, syms, "BOOL", left.nextId};
+      code := strConcat{"(", strConcat{left.code, strConcat{" || ", strConcat{right.code, ")"}}}};
+      left <- ParseRes{code, right.pos, "BOOL", strConcat{left.lifted, right.lifted}, right.nextId};
+    };
+    return left;
+  };
+
+  // ==========================================================================
+  // Statement & Block Parser
+  // ==========================================================================
+
+  parseBlockStmts : (toks : List<String>, startPos : Int, syms : String, isFnBody : Bool, fnRetTag : String, nextId : Int) -> ParseRes := {
+    mut p : Int := startPos;
+    mut curSyms : String := syms;
+    mut buf : String := "";
+    mut liftedAcc : String := "";
+    mut curId : Int := nextId;
+    if (tokAt{toks, p} == "OP:{") { p <- p + 1; };
+
+    while (tokAt{toks, p} != "OP:}" && tokAt{toks, p} != "EOF:") {
+      t := tokAt{toks, p};
+      if (t == "KW:package" || t == "KW:using") {
+        while (tokAt{toks, p} != "OP:;" && tokAt{toks, p} != "EOF:") { p <- p + 1; };
+        if (tokAt{toks, p} == "OP:;") { p <- p + 1; };
+      } else if (t == "KW:mut") {
+        vname := tokVal{tokAt{toks, p + 1}};
+        mut q : Int := p + 2;
+        mut annTag := "";
+        if (tokAt{toks, q} == "OP::") {
+          tr := parseTypeSpec{toks, q + 1, curSyms};
+          annTag <- tr.tag;
+          q <- tr.pos;
+        };
+        if (tokAt{toks, q} == "OP::=") { q <- q + 1; };
+        init := parseOr{toks, q, curSyms, annTag, curId};
+        liftedAcc <- strConcat{liftedAcc, init.lifted};
+        curId <- init.nextId;
+        mut finalTag := init.ty;
+        if (strLen{annTag} > 0) { finalTag <- annTag; };
+        initC := coerceToExpected{init.code, init.ty, finalTag};
+        curSyms <- addSym{curSyms, vname, finalTag};
+        curSyms <- addSym{curSyms, strConcat{"@local:", vname}, "YES"};
+        buf <- strConcat{buf, strConcat{" ", strConcat{tagToCType{finalTag}, strConcat{" ", strConcat{vname, strConcat{" = ", strConcat{initC, ";\n"}}}}}}};
+        p <- init.pos;
+        if (tokAt{toks, p} == "OP:;") { p <- p + 1; };
+      } else if (t == "KW:break") {
+        buf <- strConcat{buf, " break;\n"};
+        p <- p + 1;
+        if (tokAt{toks, p} == "OP:;") { p <- p + 1; };
+      } else if (t == "KW:continue") {
+        buf <- strConcat{buf, " continue;\n"};
+        p <- p + 1;
+        if (tokAt{toks, p} == "OP:;") { p <- p + 1; };
+      } else if (t == "KW:return") {
+        if (tokAt{toks, p + 1} == "OP:;") {
+          buf <- strConcat{buf, " return;\n"};
+          p <- p + 2;
+        } else {
+          rv := parseOr{toks, p + 1, curSyms, fnRetTag, curId};
+          liftedAcc <- strConcat{liftedAcc, rv.lifted};
+          curId <- rv.nextId;
+          rvC := coerceToExpected{rv.code, rv.ty, fnRetTag};
+          buf <- strConcat{buf, strConcat{" return ", strConcat{rvC, ";\n"}}};
+          p <- rv.pos;
+          if (tokAt{toks, p} == "OP:;") { p <- p + 1; };
+        };
+      } else if (t == "OP:@" && (tokAt{toks, p + 1} == "ID:parallel" || tokAt{toks, p + 1} == "ID:simd") && tokAt{toks, p + 2} == "KW:for") {
+        isPar := tokAt{toks, p + 1} == "ID:parallel";
+        mut q : Int := p + 3;
+        if (tokAt{toks, q} == "OP:(") { q <- q + 1; };
+        ivar := tokVal{tokAt{toks, q}};
+        q <- q + 2;
+        sE := parseOr{toks, q, curSyms, "I64", curId};
+        liftedAcc <- strConcat{liftedAcc, sE.lifted};
+        curId <- sE.nextId;
+        q <- sE.pos;
+        if (tokAt{toks, q} == "OP:..") { q <- q + 1; };
+        eE := parseOr{toks, q, curSyms, "I64", curId};
+        liftedAcc <- strConcat{liftedAcc, eE.lifted};
+        curId <- eE.nextId;
+        q <- eE.pos;
+        if (tokAt{toks, q} == "OP:)") { q <- q + 1; };
+        loopSyms := addSym{addSym{curSyms, ivar, "I64"}, strConcat{"@local:", ivar}, "YES"};
+        body := parseBlockStmts{toks, q, loopSyms, false, fnRetTag, curId};
+        liftedAcc <- strConcat{liftedAcc, body.lifted};
+        curId <- body.nextId;
+        mut prag := " #pragma omp simd\n";
+        if (isPar) { prag <- " #pragma omp parallel for schedule(static)\n"; };
+        buf <- strConcat{buf, strConcat{prag, strConcat{" for (int64_t ", strConcat{ivar, strConcat{" = ", strConcat{sE.code, strConcat{"; ", strConcat{ivar, strConcat{" < ", strConcat{eE.code, strConcat{"; ", strConcat{ivar, strConcat{"++) {\n", strConcat{body.code, " }\n"}}}}}}}}}}}}}};
+        p <- body.pos;
+        if (tokAt{toks, p} == "OP:;") { p <- p + 1; };
+      } else if (t == "KW:while") {
+        mut q : Int := p + 1;
+        if (tokAt{toks, q} == "OP:(") { q <- q + 1; };
+        cond := parseOr{toks, q, curSyms, "BOOL", curId};
+        liftedAcc <- strConcat{liftedAcc, cond.lifted};
+        curId <- cond.nextId;
+        q <- cond.pos;
+        if (tokAt{toks, q} == "OP:)") { q <- q + 1; };
+        body := parseBlockStmts{toks, q, curSyms, false, fnRetTag, curId};
+        liftedAcc <- strConcat{liftedAcc, body.lifted};
+        curId <- body.nextId;
+        buf <- strConcat{buf, strConcat{" while (", strConcat{cond.code, strConcat{") {\n", strConcat{body.code, " }\n"}}}}};
+        p <- body.pos;
+        if (tokAt{toks, p} == "OP:;") { p <- p + 1; };
+      } else if (t == "KW:if") {
+        mut q : Int := p + 1;
+        if (tokAt{toks, q} == "OP:(") { q <- q + 1; };
+        cond := parseOr{toks, q, curSyms, "BOOL", curId};
+        liftedAcc <- strConcat{liftedAcc, cond.lifted};
+        curId <- cond.nextId;
+        q <- cond.pos;
+        if (tokAt{toks, q} == "OP:)") { q <- q + 1; };
+        thenB := parseBlockStmts{toks, q, curSyms, isFnBody, fnRetTag, curId};
+        liftedAcc <- strConcat{liftedAcc, thenB.lifted};
+        curId <- thenB.nextId;
+        q <- thenB.pos;
+        mut stmtCode := strConcat{" if (", strConcat{cond.code, strConcat{") {\n", strConcat{thenB.code, " }"}}}};
+        while (tokAt{toks, q} == "KW:else" && tokAt{toks, q + 1} == "KW:if") {
+          mut eq : Int := q + 2;
+          if (tokAt{toks, eq} == "OP:(") { eq <- eq + 1; };
+          ec := parseOr{toks, eq, curSyms, "BOOL", curId};
+          liftedAcc <- strConcat{liftedAcc, ec.lifted};
+          curId <- ec.nextId;
+          eq <- ec.pos;
+          if (tokAt{toks, eq} == "OP:)") { eq <- eq + 1; };
+          eb := parseBlockStmts{toks, eq, curSyms, isFnBody, fnRetTag, curId};
+          liftedAcc <- strConcat{liftedAcc, eb.lifted};
+          curId <- eb.nextId;
+          stmtCode <- strConcat{stmtCode, strConcat{" else if (", strConcat{ec.code, strConcat{") {\n", strConcat{eb.code, " }"}}}}};
+          q <- eb.pos;
+        };
+        if (tokAt{toks, q} == "KW:else") {
+          elseB := parseBlockStmts{toks, q + 1, curSyms, isFnBody, fnRetTag, curId};
+          liftedAcc <- strConcat{liftedAcc, elseB.lifted};
+          curId <- elseB.nextId;
+          stmtCode <- strConcat{stmtCode, strConcat{" else {\n", strConcat{elseB.code, " }"}}};
+          q <- elseB.pos;
+        };
+        buf <- strConcat{buf, strConcat{stmtCode, "\n"}};
+        p <- q;
+        if (tokAt{toks, p} == "OP:;") { p <- p + 1; };
+      } else if (tokKind{t} == "ID" && tokAt{toks, p + 1} == "OP:[") {
+        vname := tokVal{t};
+        idxE := parseOr{toks, p + 2, curSyms, "I64", curId};
+        liftedAcc <- strConcat{liftedAcc, idxE.lifted};
+        curId <- idxE.nextId;
+        mut aq : Int := idxE.pos;
+        if (tokAt{toks, aq} == "OP:]") { aq <- aq + 1; };
+        if (tokAt{toks, aq} == "OP:<-") {
+          lty := lookupSym{curSyms, vname};
+          mut elemTy := "I64";
+          mut setFn := "dk_list_i64_set";
+          if (lty == "LIST_F64") { elemTy <- "F64"; setFn <- "dk_list_f64_set"; }
+          else if (lty == "LIST_F32") { elemTy <- "F32"; setFn <- "dk_list_f32_set"; }
+          else if (lty == "LIST_U8") { elemTy <- "U8"; setFn <- "dk_list_u8_set"; }
+          else if (lty == "LIST_STR") { elemTy <- "STR"; setFn <- "dk_list_str_set"; };
+          rhs := parseOr{toks, aq + 1, curSyms, elemTy, curId};
+          liftedAcc <- strConcat{liftedAcc, rhs.lifted};
+          curId <- rhs.nextId;
+          rhsC := coerceToExpected{rhs.code, rhs.ty, elemTy};
+          buf <- strConcat{buf, strConcat{" ", strConcat{setFn, strConcat{"(", strConcat{vname, strConcat{", ", strConcat{idxE.code, strConcat{", ", strConcat{rhsC, ");\n"}}}}}}}}};
+          p <- rhs.pos;
+          if (tokAt{toks, p} == "OP:;") { p <- p + 1; };
+        } else {
+          p <- aq;
+          if (tokAt{toks, p} == "OP:;") { p <- p + 1; };
+        };
+      } else if (tokKind{t} == "ID" && tokAt{toks, p + 1} == "OP:." && tokAt{toks, p + 3} == "OP:<-") {
+        vname := tokVal{t};
+        fname := tokVal{tokAt{toks, p + 2}};
+        vty := lookupSym{curSyms, vname};
+        mut fty := "";
+        mut sep := ".";
+        mut baseVty := vty;
+        if (strStartsWith{baseVty, "MUTREF:"}) {
+          baseVty <- strSlice{baseVty, 7, strLen{baseVty}};
+          sep <- "->";
+        };
+        if (strStartsWith{baseVty, "CTX:"}) {
+          fty <- lookupSym{curSyms, strConcat{strSlice{baseVty, 4, strLen{baseVty}}, strConcat{".", fname}}};
+        };
+        rhs := parseOr{toks, p + 4, curSyms, fty, curId};
+        liftedAcc <- strConcat{liftedAcc, rhs.lifted};
+        curId <- rhs.nextId;
+        rhsC := coerceToExpected{rhs.code, rhs.ty, fty};
+        buf <- strConcat{buf, strConcat{" ", strConcat{vname, strConcat{sep, strConcat{fname, strConcat{" = ", strConcat{rhsC, ";\n"}}}}}}};
+        p <- rhs.pos;
+        if (tokAt{toks, p} == "OP:;") { p <- p + 1; };
+      } else if (tokKind{t} == "ID" && tokAt{toks, p + 1} == "OP:<-") {
+        vname := tokVal{t};
+        rawVty := lookupSym{curSyms, vname};
+        isMutRef := strStartsWith{rawVty, "MUTREF:"};
+        mut vty := rawVty;
+        if (isMutRef) { vty <- strSlice{rawVty, 7, strLen{rawVty}}; };
+        rhs := parseOr{toks, p + 2, curSyms, vty, curId};
+        liftedAcc <- strConcat{liftedAcc, rhs.lifted};
+        curId <- rhs.nextId;
+        rhsC := coerceToExpected{rhs.code, rhs.ty, vty};
+        mut lhsC := vname;
+        if (isMutRef) { lhsC <- strConcat{"(*", strConcat{vname, ")"}}; };
+        buf <- strConcat{buf, strConcat{" ", strConcat{lhsC, strConcat{" = ", strConcat{rhsC, ";\n"}}}}};
+        p <- rhs.pos;
+        if (tokAt{toks, p} == "OP:;") { p <- p + 1; };
+      } else if (tokKind{t} == "ID" && (tokAt{toks, p + 1} == "OP::=" || tokAt{toks, p + 1} == "OP::")) {
+        vname := tokVal{t};
+        mut q : Int := p + 1;
+        mut annTag := "";
+        if (tokAt{toks, q} == "OP::") {
+          tr := parseTypeSpec{toks, q + 1, curSyms};
+          annTag <- tr.tag;
+          q <- tr.pos;
+        };
+        if (tokAt{toks, q} == "OP::=") { q <- q + 1; };
+        init := parseOr{toks, q, curSyms, annTag, curId};
+        liftedAcc <- strConcat{liftedAcc, init.lifted};
+        curId <- init.nextId;
+        mut finalTag := init.ty;
+        if (strLen{annTag} > 0) { finalTag <- annTag; };
+        initC := coerceToExpected{init.code, init.ty, finalTag};
+        curSyms <- addSym{curSyms, vname, finalTag};
+        curSyms <- addSym{curSyms, strConcat{"@local:", vname}, "YES"};
+        buf <- strConcat{buf, strConcat{" ", strConcat{tagToCType{finalTag}, strConcat{" ", strConcat{vname, strConcat{" = ", strConcat{initC, ";\n"}}}}}}};
+        p <- init.pos;
+        if (tokAt{toks, p} == "OP:;") { p <- p + 1; };
+      } else {
+        mut expE := "";
+        if (isFnBody && fnRetTag != "UNIT") { expE <- fnRetTag; };
+        e := parseOr{toks, p, curSyms, expE, curId};
+        liftedAcc <- strConcat{liftedAcc, e.lifted};
+        curId <- e.nextId;
+        p <- e.pos;
+        if (tokAt{toks, p} == "OP:;") { p <- p + 1; };
+        if (isFnBody && fnRetTag != "UNIT" && tokAt{toks, p} == "OP:}") {
+          retC := coerceToExpected{e.code, e.ty, fnRetTag};
+          buf <- strConcat{buf, strConcat{" return ", strConcat{retC, ";\n"}}};
+        } else {
+          buf <- strConcat{buf, strConcat{" ", strConcat{e.code, ";\n"}}};
+        };
+      };
+    };
+
+    if (tokAt{toks, p} == "OP:}") { p <- p + 1; };
+    return ParseRes{buf, p, curSyms, liftedAcc, curId};
+  };
+
+  // ==========================================================================
+  // Top-Level Module Compiler (Contexts + Sealed Sums + Closures + Functions)
+  // ==========================================================================
+
+  compileModuleToC : (toks : List<String>, emitMain : Bool) -> String := {
+    mut p : Int := 0;
+    if (tokAt{toks, p} == "OP:{") { p <- p + 1; };
+
+    mut syms : String := ";";
+    mut typeDefs : String := "";
+    mut fwdDecls : String := "";
+    mut sumDefs : String := "";
+
+    // Pass 1A: Pre-register sealed sum names so Contexts & functions recognize `SUM:<Name>`
+    mut sp : Int := p;
+    mut spDepth : Int := 0;
+    while (tokAt{toks, sp} != "EOF:") {
+      stk := tokAt{toks, sp};
+      if (stk == "OP:{") {
+        spDepth <- spDepth + 1;
+        sp <- sp + 1;
+      } else if (stk == "OP:}") {
+        if (spDepth == 0) {
+          sp <- listLen{toks};
+        } else {
+          spDepth <- spDepth - 1;
+          sp <- sp + 1;
+        };
+      } else if (spDepth == 0 && stk == "KW:sealed") {
+        sname := tokVal{tokAt{toks, sp + 1}};
+        mut q : Int := sp + 2;
+        if (tokAt{toks, q} == "OP::=") { q <- q + 1; };
+        mut varsCsv := "";
+        mut unionFields := "";
+        mut injHelpers := "";
+        mut vc : Int := 0;
+        while (tokAt{toks, q} != "OP:;" && tokAt{toks, q} != "EOF:") {
+          if (tokKind{tokAt{toks, q}} == "ID") {
+            vname := tokVal{tokAt{toks, q}};
+            if (vc == 0) { varsCsv <- vname; }
+            else { varsCsv <- strConcat{varsCsv, strConcat{",", vname}}; };
+            syms <- addSym{syms, strConcat{"@tag:", strConcat{sname, strConcat{".", vname}}}, intToStr{vc}};
+            unionFields <- strConcat{unionFields, strConcat{" dk_ctx_", strConcat{vname, strConcat{" v_", strConcat{vname, ";\n"}}}}};
+            injHelpers <- strConcat{injHelpers, strConcat{"static inline dk_sum_", strConcat{sname, strConcat{" dk_inj_", strConcat{sname, strConcat{"_", strConcat{vname, strConcat{"(dk_ctx_", strConcat{vname, strConcat{" v) { dk_sum_", strConcat{sname, strConcat{" r; r.tag = ", strConcat{intToStr{vc}, strConcat{"; r.data.v_", strConcat{vname, " = v; return r; }\n"}}}}}}}}}}}}}}};
+            vc <- vc + 1;
+          };
+          q <- q + 1;
+        };
+        syms <- addSym{syms, strConcat{"@sum:", sname}, varsCsv};
+        sumDefs <- strConcat{sumDefs, strConcat{"typedef struct {\n int64_t tag;\n union {\n", strConcat{unionFields, strConcat{" } data;\n} dk_sum_", strConcat{sname, ";\n"}}}}};
+        sumDefs <- strConcat{sumDefs, strConcat{injHelpers, "\n"}};
+        if (tokAt{toks, q} == "OP:;") { q <- q + 1; };
+        sp <- q;
+      } else {
+        sp <- sp + 1;
+      };
+    };
+
+    // Pass 1B: Pre-scan Context definitions & top-level function signatures
+    mut scanPos : Int := p;
+    while (tokAt{toks, scanPos} != "OP:}" && tokAt{toks, scanPos} != "EOF:") {
+      st := tokAt{toks, scanPos};
+      if (st == "OP:@" && tokAt{toks, scanPos + 1} == "ID:op_overload" && tokAt{toks, scanPos + 2} == "OP:(") {
+        tgt := tokVal{tokAt{toks, scanPos + 3}};
+        opSym := tokVal{tokAt{toks, scanPos + 5}};
+        ta := parseTypeSpec{toks, scanPos + 7, syms};
+        tb := parseTypeSpec{toks, ta.pos + 1, syms};
+        syms <- addSym{syms, strConcat{"@op:", strConcat{opSym, strConcat{":", strConcat{ta.tag, strConcat{":", tb.tag}}}}}, tgt};
+        mut q : Int := tb.pos;
+        while (tokAt{toks, q} != "OP:;" && tokAt{toks, q} != "EOF:") { q <- q + 1; };
+        if (tokAt{toks, q} == "OP:;") { q <- q + 1; };
+        scanPos <- q;
+      } else if (st == "OP:@") {
+        scanPos <- scanPos + 2;
+        if (tokAt{toks, scanPos} == "OP:(") {
+          while (tokAt{toks, scanPos} != "OP:)" && tokAt{toks, scanPos} != "EOF:") { scanPos <- scanPos + 1; };
+          if (tokAt{toks, scanPos} == "OP:)") { scanPos <- scanPos + 1; };
+        } else if (tokAt{toks, scanPos} == "OP:{") {
+          while (tokAt{toks, scanPos} != "OP:}" && tokAt{toks, scanPos} != "EOF:") { scanPos <- scanPos + 1; };
+          if (tokAt{toks, scanPos} == "OP:}") { scanPos <- scanPos + 1; };
+        };
+      } else if (st == "KW:extern") {
+        mut q : Int := scanPos + 1;
+        if (tokKind{tokAt{toks, q}} == "STR") { q <- q + 1; };
+        ename := tokVal{tokAt{toks, q}};
+        q <- q + 1;
+        if (tokAt{toks, q} == "OP::") { q <- q + 1; };
+        if (tokAt{toks, q} == "OP:(") { q <- q + 1; };
+        mut cParams := "";
+        mut ptypesCsv := "";
+        mut pc : Int := 0;
+        while (tokAt{toks, q} != "OP:)" && tokAt{toks, q} != "EOF:") {
+          pname := tokVal{tokAt{toks, q}};
+          q <- q + 1;
+          mut ptag := "I64";
+          if (tokAt{toks, q} == "OP::") {
+            tr := parseTypeSpec{toks, q + 1, syms};
+            ptag <- tr.tag;
+            q <- tr.pos;
+          };
+          pDecl := strConcat{tagToCType{ptag}, strConcat{" ", pname}};
+          if (pc == 0) { cParams <- pDecl; ptypesCsv <- ptag; }
+          else { cParams <- strConcat{cParams, strConcat{", ", pDecl}}; ptypesCsv <- strConcat{ptypesCsv, strConcat{",", ptag}}; };
+          pc <- pc + 1;
+          if (tokAt{toks, q} == "OP:,") { q <- q + 1; };
+        };
+        if (tokAt{toks, q} == "OP:)") { q <- q + 1; };
+        mut rtag := "UNIT";
+        if (tokAt{toks, q} == "OP:->") {
+          rt := parseTypeSpec{toks, q + 1, syms};
+          rtag <- rt.tag;
+          q <- rt.pos;
+        };
+        if (tokAt{toks, q} == "OP:;") { q <- q + 1; };
+        if (pc == 0) { cParams <- "void"; };
+        syms <- addSym{syms, ename, rtag};
+        syms <- addSym{syms, strConcat{"@fn_params:", ename}, ptypesCsv};
+        syms <- addSym{syms, strConcat{"@extern:", ename}, "YES"};
+        fwdDecls <- strConcat{fwdDecls, strConcat{"extern ", strConcat{tagToCType{rtag}, strConcat{" ", strConcat{ename, strConcat{"(", strConcat{cParams, ");\n"}}}}}}};
+        scanPos <- q;
+      } else if (st == "KW:sealed" || st == "KW:package" || st == "KW:using" || st == "KW:theorem" || st == "KW:axiom") {
+        while (tokAt{toks, scanPos} != "OP:;" && tokAt{toks, scanPos} != "EOF:") { scanPos <- scanPos + 1; };
+        if (tokAt{toks, scanPos} == "OP:;") { scanPos <- scanPos + 1; };
+      } else if (tokKind{st} == "ID" && tokAt{toks, scanPos + 1} == "OP::=" && tokAt{toks, scanPos + 2} == "OP:{") {
+        cname := tokVal{st};
+        syms <- addSym{syms, cname, strConcat{"CTX:", cname}};
+        syms <- addSym{syms, strConcat{"@ctx:", cname}, "YES"};
+        mut q : Int := scanPos + 3;
+        mut fieldsC := "";
+        mut fnamesCsv := "";
+        mut ftypesCsv := "";
+        mut fc : Int := 0;
+        while (tokAt{toks, q} != "OP:}" && tokAt{toks, q} != "EOF:") {
+          if (tokKind{tokAt{toks, q}} == "ID" && tokAt{toks, q + 1} == "OP::") {
+            fname := tokVal{tokAt{toks, q}};
+            tr := parseTypeSpec{toks, q + 2, syms};
+            syms <- addSym{syms, strConcat{cname, strConcat{".", fname}}, tr.tag};
+            fieldsC <- strConcat{fieldsC, strConcat{" ", strConcat{tagToCType{tr.tag}, strConcat{" ", strConcat{fname, ";\n"}}}}};
+            if (fc == 0) {
+              fnamesCsv <- fname;
+              ftypesCsv <- tr.tag;
+            } else {
+              fnamesCsv <- strConcat{fnamesCsv, strConcat{",", fname}};
+              ftypesCsv <- strConcat{ftypesCsv, strConcat{",", tr.tag}};
+            };
+            fc <- fc + 1;
+            q <- tr.pos;
+            if (tokAt{toks, q} == "OP:;") { q <- q + 1; };
+          } else {
+            q <- q + 1;
+          };
+        };
+        if (fc == 0) { fieldsC <- " int64_t _unit;\n"; };
+        if (tokAt{toks, q} == "OP:}") { q <- q + 1; };
+        if (tokAt{toks, q} == "OP:;") { q <- q + 1; };
+        syms <- addSym{syms, strConcat{"@ctx_fnames:", cname}, fnamesCsv};
+        syms <- addSym{syms, strConcat{"@ctx_ftypes:", cname}, ftypesCsv};
+        typeDefs <- strConcat{typeDefs, strConcat{"typedef struct {\n", strConcat{fieldsC, strConcat{"} dk_ctx_", strConcat{cname, ";\n\n"}}}}};
+        scanPos <- q;
+      } else if (cgIsTopFnDef{toks, scanPos, syms}) {
+        fname := tokVal{st};
+        mut q : Int := scanPos + 3;
+        mut ptypesCsv := "";
+        mut pc : Int := 0;
+        while (tokAt{toks, q} != "OP:)" && tokAt{toks, q} != "EOF:") {
+          q <- q + 1;
+          mut ptag := "I64";
+          if (tokAt{toks, q} == "OP::") {
+            tr := parseTypeSpec{toks, q + 1, syms};
+            ptag <- tr.tag;
+            q <- tr.pos;
+          };
+          if (pc == 0) { ptypesCsv <- ptag; }
+          else { ptypesCsv <- strConcat{ptypesCsv, strConcat{",", ptag}}; };
+          pc <- pc + 1;
+          if (tokAt{toks, q} == "OP:,") { q <- q + 1; };
+        };
+        if (tokAt{toks, q} == "OP:)" && tokAt{toks, q + 1} == "OP:->") {
+          rt := parseTypeSpec{toks, q + 2, syms};
+          syms <- addSym{syms, fname, rt.tag};
+          syms <- addSym{syms, strConcat{"@fn_params:", fname}, ptypesCsv};
+          syms <- addSym{syms, strConcat{"@fn_ret:", fname}, rt.tag};
+          q <- rt.pos;
+        };
+        while (tokAt{toks, q} != "OP:{" && tokAt{toks, q} != "EOF:") { q <- q + 1; };
+        if (tokAt{toks, q} == "OP:{") {
+          mut bd : Int := 1;
+          q <- q + 1;
+          while (bd > 0 && tokAt{toks, q} != "EOF:") {
+            if (tokAt{toks, q} == "OP:{") { bd <- bd + 1; }
+            else if (tokAt{toks, q} == "OP:}") { bd <- bd - 1; };
+            q <- q + 1;
+          };
+        };
+        if (tokAt{toks, q} == "OP:;") { q <- q + 1; };
+        scanPos <- q;
+      } else {
+        scanPos <- scanPos + 1;
+      };
+    };
+
+    mut liftedDefs : String := "";
+    mut fnDefs : String := "";
+    mut exportDefs : String := "";
+    mut mainBody : String := "";
+    mut curId : Int := 0;
+    mut pendingExport : Bool := false;
+    mut pendingExportSym : String := "";
+
+    // Pass 2: Emit top-level functions & script statements
+    while (tokAt{toks, p} != "OP:}" && tokAt{toks, p} != "EOF:") {
+      t := tokAt{toks, p};
+      if (t == "OP:@" && tokAt{toks, p + 1} == "ID:op_overload") {
+        while (tokAt{toks, p} != "OP:;" && tokAt{toks, p} != "EOF:") { p <- p + 1; };
+        if (tokAt{toks, p} == "OP:;") { p <- p + 1; };
+      } else if (t == "OP:@" && (tokAt{toks, p + 1} == "ID:parallel" || tokAt{toks, p + 1} == "ID:simd") && tokAt{toks, p + 2} == "KW:for") {
+        isPar := tokAt{toks, p + 1} == "ID:parallel";
+        mut q : Int := p + 3;
+        if (tokAt{toks, q} == "OP:(") { q <- q + 1; };
+        ivar := tokVal{tokAt{toks, q}};
+        q <- q + 2;
+        sE := parseOr{toks, q, syms, "I64", curId};
+        liftedDefs <- strConcat{liftedDefs, sE.lifted};
+        curId <- sE.nextId;
+        q <- sE.pos;
+        if (tokAt{toks, q} == "OP:..") { q <- q + 1; };
+        eE := parseOr{toks, q, syms, "I64", curId};
+        liftedDefs <- strConcat{liftedDefs, eE.lifted};
+        curId <- eE.nextId;
+        q <- eE.pos;
+        if (tokAt{toks, q} == "OP:)") { q <- q + 1; };
+        loopSyms := addSym{addSym{syms, ivar, "I64"}, strConcat{"@local:", ivar}, "YES"};
+        body := parseBlockStmts{toks, q, loopSyms, false, "UNIT", curId};
+        liftedDefs <- strConcat{liftedDefs, body.lifted};
+        curId <- body.nextId;
+        mut prag := " #pragma omp simd\n";
+        if (isPar) { prag <- " #pragma omp parallel for schedule(static)\n"; };
+        mainBody <- strConcat{mainBody, strConcat{prag, strConcat{" for (int64_t ", strConcat{ivar, strConcat{" = ", strConcat{sE.code, strConcat{"; ", strConcat{ivar, strConcat{" < ", strConcat{eE.code, strConcat{"; ", strConcat{ivar, strConcat{"++) {\n", strConcat{body.code, " }\n"}}}}}}}}}}}}}};
+        p <- body.pos;
+        if (tokAt{toks, p} == "OP:;") { p <- p + 1; };
+      } else if (t == "OP:@") {
+        annName := tokVal{tokAt{toks, p + 1}};
+        p <- p + 2;
+        mut annArg := "";
+        if (tokAt{toks, p} == "OP:(") {
+          p <- p + 1;
+          if (tokKind{tokAt{toks, p}} == "STR") {
+            annArg <- tokVal{tokAt{toks, p}};
+            p <- p + 1;
+          };
+          while (tokAt{toks, p} != "OP:)" && tokAt{toks, p} != "EOF:") { p <- p + 1; };
+          if (tokAt{toks, p} == "OP:)") { p <- p + 1; };
+        } else if (tokAt{toks, p} == "OP:{") {
+          while (tokAt{toks, p} != "OP:}" && tokAt{toks, p} != "EOF:") { p <- p + 1; };
+          if (tokAt{toks, p} == "OP:}") { p <- p + 1; };
+        };
+        if (annName == "export") {
+          pendingExport <- true;
+          pendingExportSym <- annArg;
+        };
+      } else if (t == "KW:extern" || t == "KW:package" || t == "KW:using" || t == "KW:sealed" || t == "KW:theorem" || t == "KW:axiom") {
+        while (tokAt{toks, p} != "OP:;" && tokAt{toks, p} != "EOF:") { p <- p + 1; };
+        if (tokAt{toks, p} == "OP:;") { p <- p + 1; };
+      } else if (tokKind{t} == "ID" && tokAt{toks, p + 1} == "OP::=" && tokAt{toks, p + 2} == "OP:{") {
+        mut q : Int := p + 3;
+        while (tokAt{toks, q} != "OP:}" && tokAt{toks, q} != "EOF:") { q <- q + 1; };
+        if (tokAt{toks, q} == "OP:}") { q <- q + 1; };
+        if (tokAt{toks, q} == "OP:;") { q <- q + 1; };
+        p <- q;
+      } else if (cgIsTopFnDef{toks, p, syms}) {
+        fname := tokVal{t};
+        mut q : Int := p + 3;
+        mut cParams : String := "";
+        mut fnSyms : String := syms;
+        mut paramCount : Int := 0;
+        while (tokAt{toks, q} != "OP:)" && tokAt{toks, q} != "EOF:") {
+          pname := tokVal{tokAt{toks, q}};
+          q <- q + 1;
+          if (tokAt{toks, q} == "OP::") { q <- q + 1; };
+          pt := parseTypeSpec{toks, q, syms};
+          q <- pt.pos;
+          fnSyms <- addSym{fnSyms, pname, pt.tag};
+          fnSyms <- addSym{fnSyms, strConcat{"@local:", pname}, "YES"};
+          paramDecl := strConcat{tagToCType{pt.tag}, strConcat{" ", pname}};
+          if (paramCount == 0) { cParams <- paramDecl; }
+          else { cParams <- strConcat{cParams, strConcat{", ", paramDecl}}; };
+          paramCount <- paramCount + 1;
+          if (tokAt{toks, q} == "OP:,") { q <- q + 1; };
+        };
+        if (paramCount == 0) { cParams <- "void"; };
+        if (tokAt{toks, q} == "OP:)") { q <- q + 1; };
+        if (tokAt{toks, q} == "OP:->") { q <- q + 1; };
+        rt := parseTypeSpec{toks, q, syms};
+        retC := tagToCType{rt.tag};
+        q <- rt.pos;
+        if (tokAt{toks, q} == "OP::=") { q <- q + 1; };
+        body := parseBlockStmts{toks, q, fnSyms, true, rt.tag, curId};
+        liftedDefs <- strConcat{liftedDefs, body.lifted};
+        curId <- body.nextId;
+        sig := strConcat{"static ", strConcat{retC, strConcat{" dk_fn_", strConcat{fname, strConcat{"(", strConcat{cParams, ")"}}}}}};
+        fwdDecls <- strConcat{fwdDecls, strConcat{sig, ";\n"}};
+        fnDefs <- strConcat{fnDefs, strConcat{sig, strConcat{" {\n", strConcat{body.code, "}\n\n"}}}};
+        if (pendingExport) {
+          mut expSym := fname;
+          if (strLen{pendingExportSym} > 0) { expSym <- pendingExportSym; };
+          // Build C-ABI parameter list & forwarding args
+          mut eq : Int := p + 3;
+          mut abiParams := "";
+          mut fwdArgs := "";
+          mut epc : Int := 0;
+          while (tokAt{toks, eq} != "OP:)" && tokAt{toks, eq} != "EOF:") {
+            epname := tokVal{tokAt{toks, eq}};
+            eq <- eq + 1;
+            if (tokAt{toks, eq} == "OP::") { eq <- eq + 1; };
+            ept := parseTypeSpec{toks, eq, syms};
+            eq <- ept.pos;
+            mut abiTy := tagToCType{ept.tag};
+            mut argExpr := epname;
+            if (ept.tag == "STR") {
+              abiTy <- "const char*";
+              argExpr <- strConcat{"dk_str_from_cstr(", strConcat{epname, ")"}};
+            };
+            if (epc > 0) {
+              abiParams <- strConcat{abiParams, ", "};
+              fwdArgs <- strConcat{fwdArgs, ", "};
+            };
+            abiParams <- strConcat{abiParams, strConcat{abiTy, strConcat{" ", epname}}};
+            fwdArgs <- strConcat{fwdArgs, argExpr};
+            epc <- epc + 1;
+            if (tokAt{toks, eq} == "OP:,") { eq <- eq + 1; };
+          };
+          if (epc == 0) { abiParams <- "void"; };
+          mut abiRet := retC;
+          mut callBody := strConcat{" return dk_fn_", strConcat{fname, strConcat{"(", strConcat{fwdArgs, ");\n"}}}};
+          if (rt.tag == "STR") {
+            abiRet <- "const char*";
+            callBody <- strConcat{" return dk_fn_", strConcat{fname, strConcat{"(", strConcat{fwdArgs, ").data;\n"}}}};
+          } else if (rt.tag == "UNIT") {
+            callBody <- strConcat{" dk_fn_", strConcat{fname, strConcat{"(", strConcat{fwdArgs, ");\n"}}}};
+          };
+          exportDefs <- strConcat{exportDefs, strConcat{"DEDUKT_EXPORT ", strConcat{abiRet, strConcat{" ", strConcat{expSym, strConcat{"(", strConcat{abiParams, strConcat{") {\n", strConcat{callBody, "}\n\n"}}}}}}}}};
+          pendingExport <- false;
+          pendingExportSym <- "";
+        };
+        p <- body.pos;
+        if (tokAt{toks, p} == "OP:;") { p <- p + 1; };
+      } else {
+        if (t == "KW:mut") {
+          vname := tokVal{tokAt{toks, p + 1}};
+          mut q : Int := p + 2;
+          mut annTag := "";
+          if (tokAt{toks, q} == "OP::") {
+            tr := parseTypeSpec{toks, q + 1, syms};
+            annTag <- tr.tag;
+            q <- tr.pos;
+          };
+          if (tokAt{toks, q} == "OP::=") { q <- q + 1; };
+          init := parseOr{toks, q, syms, annTag, curId};
+          liftedDefs <- strConcat{liftedDefs, init.lifted};
+          curId <- init.nextId;
+          mut finalTag := init.ty;
+          if (strLen{annTag} > 0) { finalTag <- annTag; };
+          initC := coerceToExpected{init.code, init.ty, finalTag};
+          syms <- addSym{syms, vname, finalTag};
+          syms <- addSym{syms, strConcat{"@local:", vname}, "YES"};
+          mainBody <- strConcat{mainBody, strConcat{" ", strConcat{tagToCType{finalTag}, strConcat{" ", strConcat{vname, strConcat{" = ", strConcat{initC, ";\n"}}}}}}};
+          p <- init.pos;
+          if (tokAt{toks, p} == "OP:;") { p <- p + 1; };
+        } else if (t == "KW:while") {
+          mut q : Int := p + 1;
+          if (tokAt{toks, q} == "OP:(") { q <- q + 1; };
+          cond := parseOr{toks, q, syms, "BOOL", curId};
+          liftedDefs <- strConcat{liftedDefs, cond.lifted};
+          curId <- cond.nextId;
+          q <- cond.pos;
+          if (tokAt{toks, q} == "OP:)") { q <- q + 1; };
+          body := parseBlockStmts{toks, q, syms, false, "UNIT", curId};
+          liftedDefs <- strConcat{liftedDefs, body.lifted};
+          curId <- body.nextId;
+          mainBody <- strConcat{mainBody, strConcat{" while (", strConcat{cond.code, strConcat{") {\n", strConcat{body.code, " }\n"}}}}};
+          p <- body.pos;
+          if (tokAt{toks, p} == "OP:;") { p <- p + 1; };
+        } else if (t == "KW:if") {
+          mut q : Int := p + 1;
+          if (tokAt{toks, q} == "OP:(") { q <- q + 1; };
+          cond := parseOr{toks, q, syms, "BOOL", curId};
+          liftedDefs <- strConcat{liftedDefs, cond.lifted};
+          curId <- cond.nextId;
+          q <- cond.pos;
+          if (tokAt{toks, q} == "OP:)") { q <- q + 1; };
+          thenB := parseBlockStmts{toks, q, syms, false, "UNIT", curId};
+          liftedDefs <- strConcat{liftedDefs, thenB.lifted};
+          curId <- thenB.nextId;
+          q <- thenB.pos;
+          mut stmtCode := strConcat{" if (", strConcat{cond.code, strConcat{") {\n", strConcat{thenB.code, " }"}}}};
+          while (tokAt{toks, q} == "KW:else" && tokAt{toks, q + 1} == "KW:if") {
+            mut eq : Int := q + 2;
+            if (tokAt{toks, eq} == "OP:(") { eq <- eq + 1; };
+            ec := parseOr{toks, eq, syms, "BOOL", curId};
+            liftedDefs <- strConcat{liftedDefs, ec.lifted};
+            curId <- ec.nextId;
+            eq <- ec.pos;
+            if (tokAt{toks, eq} == "OP:)") { eq <- eq + 1; };
+            eb := parseBlockStmts{toks, eq, syms, false, "UNIT", curId};
+            liftedDefs <- strConcat{liftedDefs, eb.lifted};
+            curId <- eb.nextId;
+            stmtCode <- strConcat{stmtCode, strConcat{" else if (", strConcat{ec.code, strConcat{") {\n", strConcat{eb.code, " }"}}}}};
+            q <- eb.pos;
+          };
+          if (tokAt{toks, q} == "KW:else") {
+            elseB := parseBlockStmts{toks, q + 1, syms, false, "UNIT", curId};
+            liftedDefs <- strConcat{liftedDefs, elseB.lifted};
+            curId <- elseB.nextId;
+            stmtCode <- strConcat{stmtCode, strConcat{" else {\n", strConcat{elseB.code, " }"}}};
+            q <- elseB.pos;
+          };
+          mainBody <- strConcat{mainBody, strConcat{stmtCode, "\n"}};
+          p <- q;
+          if (tokAt{toks, p} == "OP:;") { p <- p + 1; };
+        } else if (tokKind{t} == "ID" && tokAt{toks, p + 1} == "OP:[") {
+          vname := tokVal{t};
+          idxE := parseOr{toks, p + 2, syms, "I64", curId};
+          liftedDefs <- strConcat{liftedDefs, idxE.lifted};
+          curId <- idxE.nextId;
+          mut aq : Int := idxE.pos;
+          if (tokAt{toks, aq} == "OP:]") { aq <- aq + 1; };
+          if (tokAt{toks, aq} == "OP:<-") {
+            lty := lookupSym{syms, vname};
+            mut elemTy := "I64";
+            mut setFn := "dk_list_i64_set";
+            if (lty == "LIST_F64") { elemTy <- "F64"; setFn <- "dk_list_f64_set"; }
+            else if (lty == "LIST_F32") { elemTy <- "F32"; setFn <- "dk_list_f32_set"; }
+            else if (lty == "LIST_U8") { elemTy <- "U8"; setFn <- "dk_list_u8_set"; }
+            else if (lty == "LIST_STR") { elemTy <- "STR"; setFn <- "dk_list_str_set"; };
+            rhs := parseOr{toks, aq + 1, syms, elemTy, curId};
+            liftedDefs <- strConcat{liftedDefs, rhs.lifted};
+            curId <- rhs.nextId;
+            rhsC := coerceToExpected{rhs.code, rhs.ty, elemTy};
+            mainBody <- strConcat{mainBody, strConcat{" ", strConcat{setFn, strConcat{"(", strConcat{vname, strConcat{", ", strConcat{idxE.code, strConcat{", ", strConcat{rhsC, ");\n"}}}}}}}}};
+            p <- rhs.pos;
+            if (tokAt{toks, p} == "OP:;") { p <- p + 1; };
+          } else {
+            p <- aq;
+            if (tokAt{toks, p} == "OP:;") { p <- p + 1; };
+          };
+        } else if (tokKind{t} == "ID" && tokAt{toks, p + 1} == "OP:." && tokAt{toks, p + 3} == "OP:<-") {
+          vname := tokVal{t};
+          fname := tokVal{tokAt{toks, p + 2}};
+          vty := lookupSym{syms, vname};
+          mut fty := "";
+          if (strStartsWith{vty, "CTX:"}) {
+            fty <- lookupSym{syms, strConcat{strSlice{vty, 4, strLen{vty}}, strConcat{".", fname}}};
+          };
+          rhs := parseOr{toks, p + 4, syms, fty, curId};
+          liftedDefs <- strConcat{liftedDefs, rhs.lifted};
+          curId <- rhs.nextId;
+          rhsC := coerceToExpected{rhs.code, rhs.ty, fty};
+          mainBody <- strConcat{mainBody, strConcat{" ", strConcat{vname, strConcat{".", strConcat{fname, strConcat{" = ", strConcat{rhsC, ";\n"}}}}}}};
+          p <- rhs.pos;
+          if (tokAt{toks, p} == "OP:;") { p <- p + 1; };
+        } else if (tokKind{t} == "ID" && tokAt{toks, p + 1} == "OP:<-") {
+          vname := tokVal{t};
+          vty := lookupSym{syms, vname};
+          rhs := parseOr{toks, p + 2, syms, vty, curId};
+          liftedDefs <- strConcat{liftedDefs, rhs.lifted};
+          curId <- rhs.nextId;
+          rhsC := coerceToExpected{rhs.code, rhs.ty, vty};
+          mainBody <- strConcat{mainBody, strConcat{" ", strConcat{vname, strConcat{" = ", strConcat{rhsC, ";\n"}}}}};
+          p <- rhs.pos;
+          if (tokAt{toks, p} == "OP:;") { p <- p + 1; };
+        } else if (tokKind{t} == "ID" && (tokAt{toks, p + 1} == "OP::=" || tokAt{toks, p + 1} == "OP::")) {
+          vname := tokVal{t};
+          mut q : Int := p + 1;
+          mut annTag := "";
+          if (tokAt{toks, q} == "OP::") {
+            tr := parseTypeSpec{toks, q + 1, syms};
+            annTag <- tr.tag;
+            q <- tr.pos;
+          };
+          if (tokAt{toks, q} == "OP::=") { q <- q + 1; };
+          init := parseOr{toks, q, syms, annTag, curId};
+          liftedDefs <- strConcat{liftedDefs, init.lifted};
+          curId <- init.nextId;
+          mut finalTag := init.ty;
+          if (strLen{annTag} > 0) { finalTag <- annTag; };
+          initC := coerceToExpected{init.code, init.ty, finalTag};
+          syms <- addSym{syms, vname, finalTag};
+          syms <- addSym{syms, strConcat{"@local:", vname}, "YES"};
+          mainBody <- strConcat{mainBody, strConcat{" ", strConcat{tagToCType{finalTag}, strConcat{" ", strConcat{vname, strConcat{" = ", strConcat{initC, ";\n"}}}}}}};
+          p <- init.pos;
+          if (tokAt{toks, p} == "OP:;") { p <- p + 1; };
+        } else {
+          e := parseOr{toks, p, syms, "", curId};
+          liftedDefs <- strConcat{liftedDefs, e.lifted};
+          curId <- e.nextId;
+          mainBody <- strConcat{mainBody, strConcat{" ", strConcat{e.code, ";\n"}}};
+          p <- e.pos;
+          if (tokAt{toks, p} == "OP:;") { p <- p + 1; };
+        };
+      };
+    };
+
+    header := "/* Generated by Self-Hosted DeduKt Compiler (dkc.dk) */\n#include \"dedukt_rt.h\"\n\n";
+    mut mainFn := "";
+    if (emitMain) {
+      mainFn <- strConcat{"int main(int argc, char** argv) {\n dk_set_args(argc, argv);\n", strConcat{mainBody, " return 0;\n}\n"}};
+    };
+    return strConcat{header, strConcat{typeDefs, strConcat{sumDefs, strConcat{fwdDecls, strConcat{"\n", strConcat{liftedDefs, strConcat{fnDefs, strConcat{exportDefs, mainFn}}}}}}}};
+  };
+
+  compileTokensToC : (toks : List<String>) -> String := {
+    return compileModuleToC{toks, true};
+  };
+}

@@ -1,0 +1,35 @@
+DeduKt Core Library — dedukt.string (String Operations, UTF-8 & Mutable StringBuilder)
+
+{
+  package dedukt.string;
+
+  strLen : (s : String) -> Int := { strLen{s}; };
+  strConcat : (a : String, b : String) -> String := { strConcat{a, b}; };
+  strSlice : (s : String, start : Int, endIdx : Int) -> String := { strSlice{s, start, endIdx}; };
+  strCharAt : (s : String, idx : Int) -> String := { strCharAt{s, idx}; };
+  strIndexOf : (s : String, sub : String) -> Int := { strIndexOf{s, sub}; };
+  strLastIndexOf : (s : String, sub : String) -> Int := { strLastIndexOf{s, sub}; };
+  strContains : (s : String, sub : String) -> Bool := { strContains{s, sub}; };
+  strStartsWith : (s : String, prefix : String) -> Bool := { strStartsWith{s, prefix}; };
+  strEndsWith : (s : String, suffix : String) -> Bool := { strEndsWith{s, suffix}; };
+  strTrim : (s : String) -> String := { strTrim{s}; };
+  strReplace : (s : String, from : String, to : String) -> String := { strReplace{s, from, to}; };
+  strSplit : (s : String, sep : String) -> List<String> := { strSplit{s, sep}; };
+  strJoin : (parts : List<String>, sep : String) -> String := { strJoin{parts, sep}; };
+  strUpper : (s : String) -> String := { strUpper{s}; };
+  strLower : (s : String) -> String := { strLower{s}; };
+  strRepeat : (s : String, count : Int) -> String := { strRepeat{s, count}; };
+  strPadLeft : (s : String, width : Int, pad : String) -> String := { strPadLeft{s, width, pad}; };
+  strPadRight : (s : String, width : Int, pad : String) -> String := { strPadRight{s, width, pad}; };
+  strUtf8Len : (s : String) -> Int := { strUtf8Len{s}; };
+  strByteAt : (s : String, idx : Int) -> Int := { strByteAt{s, idx}; };
+
+  // Mutable StringBuilder
+  sbNew : () -> Int := { sbNew{}; };
+  sbAppend : (sb : Int, s : String) -> Unit := { sbAppend{sb, s}; };
+  sbAppendInt : (sb : Int, v : Int) -> Unit := { sbAppendInt{sb, v}; };
+  sbLen : (sb : Int) -> Int := { sbLen{sb}; };
+  sbToStr : (sb : Int) -> String := { sbToStr{sb}; };
+  sbClear : (sb : Int) -> Unit := { sbClear{sb}; };
+  sbFree : (sb : Int) -> Unit := { sbFree{sb}; };
+}

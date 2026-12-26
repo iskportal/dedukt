@@ -1,0 +1,15 @@
+DeduKt System Library — dedukt.memory (Raw Allocation, Realloc, Alignment & Virtual Memory mmap)
+
+{
+  package dedukt.memory;
+
+  ptrAlloc : (bytes : Int) -> Int := { ptrAlloc{bytes}; };
+  ptrRealloc : (ptr : Int, newBytes : Int) -> Int := { ptrRealloc{ptr, newBytes}; };
+  ptrFree : (ptr : Int) -> Unit := { ptrFree{ptr}; };
+  ptrCopy : (dst : Int, src : Int, bytes : Int) -> Unit := { ptrCopy{dst, src, bytes}; };
+  ptrCompare : (a : Int, b : Int, bytes : Int) -> Int := { ptrCompare{a, b, bytes}; };
+  ptrSet : (ptr : Int, byteVal : Int, bytes : Int) -> Unit := { ptrSet{ptr, byteVal, bytes}; };
+  ptrAllocAligned : (align : Int, bytes : Int) -> Int := { ptrAllocAligned{align, bytes}; };
+  mmapAnon : (bytes : Int) -> Int := { mmapAnon{bytes}; };
+  munmapMem : (ptr : Int, bytes : Int) -> Bool := { munmapMem{ptr, bytes}; };
+}

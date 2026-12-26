@@ -1,0 +1,4 @@
+name = "DeduKt"
+defaultTargets = ["DeduKt"]
+[[lean_lib]]
+name = "DeduKt"

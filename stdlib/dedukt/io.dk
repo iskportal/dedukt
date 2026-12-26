@@ -1,0 +1,42 @@
+DeduKt Standard Library — dedukt.io (Filesystem, Streaming Handles, Metadata, Hashing, Streams)
+
+{
+  package dedukt.io;
+
+  // Whole-File & Directory Operations
+  readFile : (path : String) -> String := { ioReadFile{path}; };
+  writeFile : (path : String, content : String) -> Unit := { ioWriteFile{path, content}; };
+  appendFile : (path : String, content : String) -> Unit := { ioAppendFile{path, content}; };
+  fileExists : (path : String) -> Bool := { ioFileExists{path}; };
+  removeFile : (path : String) -> Unit := { ioRemoveFile{path}; };
+  mkdirAll : (path : String) -> Unit := { ioMkdirAll{path}; };
+  readDir : (path : String) -> List<String> := { ioReadDir{path}; };
+  readBytes : (path : String) -> List<Int> := { ioReadBytes{path}; };
+  writeBytes : (path : String, bytes : List<Int>) -> Unit := { ioWriteBytes{path, bytes}; };
+
+  // Streaming File Handles & Filesystem Metadata
+  fileOpen : (path : String, mode : String) -> Int := { fileOpen{path, mode}; };
+  fileClose : (handle : Int) -> Unit := { fileClose{handle}; };
+  fileReadLine : (handle : Int) -> String := { fileReadLine{handle}; };
+  fileReadChunk : (handle : Int, maxBytes : Int) -> String := { fileReadChunk{handle, maxBytes}; };
+  fileWriteStr : (handle : Int, data : String) -> Int := { fileWriteStr{handle, data}; };
+  fileFlush : (handle : Int) -> Unit := { fileFlush{handle}; };
+  fileEof : (handle : Int) -> Bool := { fileEof{handle}; };
+  fileSize : (path : String) -> Int := { fileSize{path}; };
+  isDir : (path : String) -> Bool := { isDir{path}; };
+  isFile : (path : String) -> Bool := { isFile{path}; };
+  renameFile : (oldPath : String, newPath : String) -> Bool := { renameFile{oldPath, newPath}; };
+  removeDir : (path : String) -> Bool := { removeDir{path}; };
+  tempDir : () -> String := { tempDir{}; };
+
+  // Hashing & Structured Serialization
+  sha256 : (text : String) -> String := { ioSha256{text}; };
+  jsonStringify : (value : Any) -> String := { ioJsonStringify{value}; };
+
+  // Stream Output
+  print : (text : String) -> Unit := { ioPrint{text}; };
+  eprintln : (text : String) -> Unit := { ioEprintln{text}; };
+  writeStdout : (text : String) -> Unit := { ioWriteStdout{text}; };
+  readStdinLine : () -> String := { ioReadStdinLine{}; };
+  readStdinExact : (n : Int) -> String := { ioReadStdinExact{n}; };
+}

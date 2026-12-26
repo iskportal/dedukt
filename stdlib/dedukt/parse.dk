@@ -1,0 +1,14 @@
+DeduKt Core Library — dedukt.parse (Safe Parsing, Formatting & OS Error Inspection)
+
+{
+  package dedukt.parse;
+
+  parseIntOk : (s : String) -> Bool := { parseIntOk{s}; };
+  parseFloatOk : (s : String) -> Bool := { parseFloatOk{s}; };
+  parseBool : (s : String) -> Bool := { parseBool{s}; };
+  intToHex : (n : Int) -> String := { intToHex{n}; };
+  intToBin : (n : Int) -> String := { intToBin{n}; };
+  floatFmt : (x : Float64, prec : Int) -> String := { floatFmt{x, prec}; };
+  osLastErrno : () -> Int := { osLastErrno{}; };
+  osStrError : (err : Int) -> String := { osStrError{err}; };
+}

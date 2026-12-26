@@ -1,0 +1,1976 @@
+DeduKt Self-Hosted Compiler — Surface & Wiring Elaborator (`selfhost.elaborator`)
+Lowers:
+  1. Concrete `ContextDecl` + `using LocalContext;` bindings
+  2. `notation` declarations (circumfix `|x|`, `‖v‖`, `⟨a, b⟩`, scripts `x^{k}`, `v_{i}`, custom infix `×`, `⊕`, `⊗`)
+  3. Generic function `<T>` call-site monomorphization (explicit & inferred) + `A . B` tuple destructuring
+  4. Named struct constructor args (`Vec2{x := 3, y := 4}`) & sequential backtick chains (`2 + 2 ` + 3`, `2 + ` + 2 + 3`)
+
+{
+  package selfhost.elaborator;
+
+  ElabResult := {
+    toks : List<String>;
+    error : String;
+  };
+
+  elTokAt : (toks : List<String>, pos : Int) -> String := {
+    if (pos < 0 || pos >= listLen{toks}) { return "EOF:"; };
+    return listGet{toks, pos};
+  };
+
+  elVal : (tok : String) -> String := {
+    idx := strIndexOf{tok, ":"};
+    if (idx < 0) { return ""; };
+    return strSlice{tok, idx + 1, strLen{tok}};
+  };
+
+  // Serialize a slice of tokens [start, end) using "\n" separator (never present inside a token)
+  elJoinSlice : (toks : List<String>, start : Int, end : Int) -> String := {
+    mut res := "";
+    mut i : Int := start;
+    while (i < end) {
+      if (i > start) { res <- strConcat{res, "\n"}; };
+      res <- strConcat{res, listGet{toks, i}};
+      i <- i + 1;
+    };
+    return res;
+  };
+
+  elPushSerialized : (dst : List<String>, ser : String) -> List<String> := {
+    mut res := dst;
+    n := strLen{ser};
+    if (n == 0) { return res; };
+    mut start : Int := 0;
+    mut i : Int := 0;
+    while (i <= n) {
+      if (i == n || strCharAt{ser, i} == "\n") {
+        if (i > start) {
+          res <- listPush{res, strSlice{ser, start, i}};
+        };
+        start <- i + 1;
+      };
+      i <- i + 1;
+    };
+    return res;
+  };
+
+  // Find matching closing delimiter for OP:{, OP:(, OP:[
+  elFindMatch : (toks : List<String>, openPos : Int, openTk : String, closeTk : String) -> Int := {
+    n := listLen{toks};
+    mut depth : Int := 0;
+    mut i : Int := openPos;
+    while (i < n) {
+      tk := listGet{toks, i};
+      if (tk == openTk) {
+        depth <- depth + 1;
+      } else if (tk == closeTk) {
+        depth <- depth - 1;
+        if (depth == 0) { return i; };
+      };
+      i <- i + 1;
+    };
+    return n - 1;
+  };
+
+  // Find index of `key` in a List<String>, or -1
+  elFindInList : (xs : List<String>, key : String) -> Int := {
+    n := listLen{xs};
+    mut i : Int := 0;
+    while (i < n) {
+      if (listGet{xs, i} == key) { return i; };
+      i <- i + 1;
+    };
+    return -1;
+  };
+
+  // Check if a ContextDecl body `[bodyStart, bodyEnd)` is a concrete namespace (all top-level members have `:=`)
+  elIsConcreteCtx : (toks : List<String>, bodyStart : Int, bodyEnd : Int) -> Bool := {
+    if (bodyStart >= bodyEnd) { return false; };
+    mut i : Int := bodyStart;
+    mut stmtCount : Int := 0;
+    mut depth : Int := 0;
+    mut hasAssign : Bool := false;
+    while (i < bodyEnd) {
+      tk := listGet{toks, i};
+      if (tk == "OP:{" || tk == "OP:(" || tk == "OP:[") {
+        depth <- depth + 1;
+      } else if (tk == "OP:}" || tk == "OP:)" || tk == "OP:]") {
+        depth <- depth - 1;
+      } else if (depth == 0 && tk == "OP::=") {
+        hasAssign <- true;
+      } else if (depth == 0 && tk == "OP:;") {
+        if (!hasAssign) { return false; };
+        stmtCount <- stmtCount + 1;
+        hasAssign <- false;
+      };
+      i <- i + 1;
+    };
+    return stmtCount > 0;
+  };
+
+  // Filter res `local ... ;` top-level members from a concrete ContextDecl body
+  // Helper to skip one top-level `local ... ;` statement cleanly
+  elSkipLocalStmt : (toks : List<String>, start : Int, limit : Int) -> Int := {
+    mut i : Int := start;
+    mut depth : Int := 0;
+    while (i < limit) {
+      tk := listGet{toks, i};
+      if (tk == "OP:{" || tk == "OP:(" || tk == "OP:[") { depth <- depth + 1; }
+      else if (tk == "OP:}" || tk == "OP:)" || tk == "OP:]") { depth <- depth - 1; }
+      else if (depth == 0 && tk == "OP:;") { return i + 1; };
+      i <- i + 1;
+    };
+    return limit;
+  };
+
+  elExtractPublicMembers : (toks : List<String>, bodyStart : Int, bodyEnd : Int) -> String := {
+    mut pubToks := listEmptyStr{};
+    mut i : Int := bodyStart;
+    while (i < bodyEnd) {
+      if (listGet{toks, i} == "KW:local") {
+        i <- elSkipLocalStmt{toks, i + 1, bodyEnd};
+      } else {
+        mut depth : Int := 0;
+        mut doneStmt : Bool := false;
+        while (i < bodyEnd && !doneStmt) {
+          tk := listGet{toks, i};
+          pubToks <- listPush{pubToks, tk};
+          if (tk == "OP:{" || tk == "OP:(" || tk == "OP:[") { depth <- depth + 1; }
+          else if (tk == "OP:}" || tk == "OP:)" || tk == "OP:]") { depth <- depth - 1; }
+          else if (depth == 0 && tk == "OP:;") { doneStmt <- true; };
+          i <- i + 1;
+        };
+      };
+    };
+    return elJoinSlice{pubToks, 0, listLen{pubToks}};
+  };
+
+  // Extract typed value fields `[mut] name : Type := defaultExpr;` from a concrete ContextDecl body
+  // Returns serialized struct field decls (`name : Type; ...`) and fills parallel default-field lists
+  CtxStructInfo := {
+    structDecls : List<String>;
+    fieldNames : List<String>;
+    fieldDefaults : List<String>;
+  };
+
+  elExtractCtxStructInfo : (toks : List<String>, bodyStart : Int, bodyEnd : Int) -> CtxStructInfo := {
+    mut sDecls := listEmptyStr{};
+    mut fNames := listEmptyStr{};
+    mut fDefs := listEmptyStr{};
+    mut i : Int := bodyStart;
+    while (i < bodyEnd) {
+      mut p : Int := i;
+      if (listGet{toks, p} == "KW:local") {
+        i <- elSkipLocalStmt{toks, p + 1, bodyEnd};
+      } else {
+        if (listGet{toks, p} == "KW:mut") { p <- p + 1; };
+        // Find terminating `;` of this top-level member statement
+        mut stmtEnd : Int := p;
+        mut depth : Int := 0;
+        mut doneS : Bool := false;
+        while (stmtEnd < bodyEnd && !doneS) {
+          st := listGet{toks, stmtEnd};
+          if (st == "OP:{" || st == "OP:(" || st == "OP:[") { depth <- depth + 1; }
+          else if (st == "OP:}" || st == "OP:)" || st == "OP:]") { depth <- depth - 1; }
+          else if (depth == 0 && st == "OP:;") { doneS <- true; };
+          if (!doneS) { stmtEnd <- stmtEnd + 1; };
+        };
+        // Check for simple typed value field: `ID:fname OP:: ID:Type OP::= <defaultExpr>`
+        if (strStartsWith{elTokAt{toks, p}, "ID:"} && elTokAt{toks, p + 1} == "OP::" &&
+            strStartsWith{elTokAt{toks, p + 2}, "ID:"} && elTokAt{toks, p + 3} == "OP::=") {
+          fname := elVal{listGet{toks, p}};
+          ftypeTok := listGet{toks, p + 2};
+          sDecls <- listPush{sDecls, listGet{toks, p}};
+          sDecls <- listPush{sDecls, "OP::"};
+          sDecls <- listPush{sDecls, ftypeTok};
+          sDecls <- listPush{sDecls, "OP:;"};
+          fNames <- listPush{fNames, fname};
+          fDefs <- listPush{fDefs, elJoinSlice{toks, p + 4, stmtEnd}};
+        };
+        i <- stmtEnd + 1;
+      };
+    };
+    return CtxStructInfo{sDecls, fNames, fDefs};
+  };
+
+  // Pass 1: Lower concrete `ContextDecl` for BOTH `using LocalContext;` AND `LocalContext{}` instantiation
+  elabContextsPass : (toks : List<String>) -> List<String> := {
+    mut cur := toks;
+    mut round : Int := 0;
+    while (round < 4) {
+      n := listLen{cur};
+      mut ctxNames := listEmptyStr{};
+      mut ctxBodies := listEmptyStr{};
+      mut structEmit := listEmptyStr{};
+      mut defCtxNames := listEmptyStr{};
+      mut defFieldNamesCsv := listEmptyStr{};
+      mut defFieldValsSer := listEmptyStr{};
+      mut stripped := listEmptyStr{};
+      mut changed : Bool := false;
+
+      // Collect concrete contexts and strip their `:= { ... };` definitions
+      mut i : Int := 0;
+      while (i < n) {
+        tk := listGet{cur, i};
+        prevCtxTk := elTokAt{cur, i - 1};
+        atCtxStart := i == 0 || prevCtxTk == "OP:;" || prevCtxTk == "OP:{";
+        if (atCtxStart && strStartsWith{tk, "ID:"} && elTokAt{cur, i + 1} == "OP::=" && elTokAt{cur, i + 2} == "OP:{") {
+          closeIdx := elFindMatch{cur, i + 2, "OP:{", "OP:}"};
+          if (elIsConcreteCtx{cur, i + 3, closeIdx}) {
+            cname := elVal{tk};
+            pubSer := elExtractPublicMembers{cur, i + 3, closeIdx};
+            ctxNames <- listPush{ctxNames, cname};
+            ctxBodies <- listPush{ctxBodies, pubSer};
+
+            // Also extract typed value fields so `FirstContext{}` instantiation works!
+            sinfo := elExtractCtxStructInfo{cur, i + 3, closeIdx};
+            if (listLen{sinfo.fieldNames} > 0) {
+              structEmit <- listPush{structEmit, strConcat{"ID:", cname}};
+              structEmit <- listPush{structEmit, "OP::="};
+              structEmit <- listPush{structEmit, "OP:{"};
+              mut si : Int := 0;
+              while (si < listLen{sinfo.structDecls}) {
+                structEmit <- listPush{structEmit, listGet{sinfo.structDecls, si}};
+                si <- si + 1;
+              };
+              structEmit <- listPush{structEmit, "OP:}"};
+              structEmit <- listPush{structEmit, "OP:;"};
+
+              // Record default field values for `FirstContext{}` / `FirstContext{field := val}`
+              mut fnCsv := "";
+              mut fvJoin := "";
+              mut fi : Int := 0;
+              while (fi < listLen{sinfo.fieldNames}) {
+                if (fi > 0) {
+                  fnCsv <- strConcat{fnCsv, ","};
+                  fvJoin <- strConcat{fvJoin, "\r"};
+                };
+                fnCsv <- strConcat{fnCsv, listGet{sinfo.fieldNames, fi}};
+                fvJoin <- strConcat{fvJoin, listGet{sinfo.fieldDefaults, fi}};
+                fi <- fi + 1;
+              };
+              defCtxNames <- listPush{defCtxNames, cname};
+              defFieldNamesCsv <- listPush{defFieldNamesCsv, fnCsv};
+              defFieldValsSer <- listPush{defFieldValsSer, fvJoin};
+            };
+
+            changed <- true;
+            i <- closeIdx + 1;
+            if (elTokAt{cur, i} == "OP:;") { i <- i + 1; };
+          } else {
+            stripped <- listPush{stripped, tk};
+            i <- i + 1;
+          };
+        } else {
+          stripped <- listPush{stripped, tk};
+          i <- i + 1;
+        };
+      };
+
+      if (!changed) {
+        return cur;
+      };
+
+      // Expand `using CtxName;` AND fill defaults on `CtxName{}` / `CtxName{field := val}`
+      mut expanded := listEmptyStr{};
+      mut emittedSet := ";";
+      mut structSpliced : Bool := false;
+      sn := listLen{stripped};
+      mut j : Int := 0;
+      while (j < sn) {
+        stk := listGet{stripped, j};
+        if (stk == "KW:using" && strStartsWith{elTokAt{stripped, j + 1}, "ID:"} && elTokAt{stripped, j + 2} == "OP:;") {
+          uname := elVal{listGet{stripped, j + 1}};
+          cidx := elFindInList{ctxNames, uname};
+          if (cidx >= 0) {
+            marker := strConcat{";", strConcat{uname, ";"}};
+            if (strIndexOf{emittedSet, marker} < 0) {
+              emittedSet <- strConcat{emittedSet, strConcat{uname, ";"}};
+              expanded <- elPushSerialized{expanded, listGet{ctxBodies, cidx}};
+            };
+            j <- j + 3;
+          } else {
+            expanded <- listPush{expanded, stk};
+            j <- j + 1;
+          };
+        } else if (strStartsWith{stk, "ID:"} && elTokAt{stripped, j + 1} == "OP:{") {
+          didx := elFindInList{defCtxNames, elVal{stk}};
+          if (didx >= 0) {
+            closeC := elFindMatch{stripped, j + 1, "OP:{", "OP:}"};
+            // Parse any explicit named overrides inside `CtxName{...}`
+            mut ovNames := listEmptyStr{};
+            mut ovVals := listEmptyStr{};
+            mut hasPositional : Bool := false;
+            mut q : Int := j + 2;
+            if (q < closeC && !(strStartsWith{listGet{stripped, q}, "ID:"} && elTokAt{stripped, q + 1} == "OP::=")) {
+              hasPositional <- true;
+            };
+            if (hasPositional) {
+              expanded <- listPush{expanded, stk};
+              j <- j + 1;
+            } else {
+              while (q < closeC) {
+                if (strStartsWith{listGet{stripped, q}, "ID:"} && elTokAt{stripped, q + 1} == "OP::=") {
+                  oname := elVal{listGet{stripped, q}};
+                  vStart := q + 2;
+                  mut vEnd : Int := vStart;
+                  mut d : Int := 0;
+                  mut doneV : Bool := false;
+                  while (vEnd < closeC && !doneV) {
+                    vt := listGet{stripped, vEnd};
+                    if (vt == "OP:{" || vt == "OP:(" || vt == "OP:[") { d <- d + 1; }
+                    else if (vt == "OP:}" || vt == "OP:)" || vt == "OP:]") { d <- d - 1; }
+                    else if (d == 0 && vt == "OP:,") { doneV <- true; };
+                    if (!doneV) { vEnd <- vEnd + 1; };
+                  };
+                  ovNames <- listPush{ovNames, oname};
+                  ovVals <- listPush{ovVals, elJoinSlice{stripped, vStart, vEnd}};
+                  q <- vEnd + 1;
+                } else {
+                  q <- q + 1;
+                };
+              };
+              // Split default field names and default value expressions
+              fnames := elSplitCsvStr{listGet{defFieldNamesCsv, didx}};
+              rawDefs := listGet{defFieldValsSer, didx};
+              mut defList := listEmptyStr{};
+              mut ds : Int := 0;
+              mut di : Int := 0;
+              rdLen := strLen{rawDefs};
+              while (di <= rdLen) {
+                if (di == rdLen || strCharAt{rawDefs, di} == "\r") {
+                  defList <- listPush{defList, strSlice{rawDefs, ds, di}};
+                  ds <- di + 1;
+                };
+                di <- di + 1;
+              };
+              expanded <- listPush{expanded, stk};
+              expanded <- listPush{expanded, "OP:{"};
+              mut fi2 : Int := 0;
+              while (fi2 < listLen{fnames}) {
+                if (fi2 > 0) { expanded <- listPush{expanded, "OP:,"}; };
+                oidx := elFindInList{ovNames, listGet{fnames, fi2}};
+                if (oidx >= 0) {
+                  expanded <- elPushSerialized{expanded, listGet{ovVals, oidx}};
+                } else if (fi2 < listLen{defList}) {
+                  expanded <- elPushSerialized{expanded, listGet{defList, fi2}};
+                };
+                fi2 <- fi2 + 1;
+              };
+              expanded <- listPush{expanded, "OP:}"};
+              j <- closeC + 1;
+            };
+          } else {
+            expanded <- listPush{expanded, stk};
+            j <- j + 1;
+          };
+        } else {
+          expanded <- listPush{expanded, stk};
+          if (!structSpliced && stk == "OP:{" && listLen{structEmit} > 0) {
+            mut se : Int := 0;
+            while (se < listLen{structEmit}) {
+              expanded <- listPush{expanded, listGet{structEmit, se}};
+              se <- se + 1;
+            };
+            structSpliced <- true;
+          };
+          j <- j + 1;
+        };
+      };
+
+      cur <- expanded;
+      round <- round + 1;
+    };
+    return cur;
+  };
+
+  // =========================================================================
+  // Pass 2: NotationPool & Surface Elaboration
+  // =========================================================================
+
+  elIsCustomOpTok : (tk : String) -> Bool := {
+    tk == "OP:×" || tk == "OP:⊕" || tk == "OP:⊗" || tk == "OP:⊙" ||
+    tk == "OP:·" || tk == "OP:÷" || tk == "OP:±" || tk == "OP:⋅" || tk == "OP:∘";
+  };
+
+  // Find start index of an operand immediately preceding `opIdx`
+  elPrevOperandStart : (toks : List<String>, opIdx : Int) -> Int := {
+    if (opIdx <= 0) { return 0; };
+    mut p : Int := opIdx - 1;
+    tk := listGet{toks, p};
+    if (tk == "OP:)" || tk == "OP:}" || tk == "OP:]") {
+      mut openTk := "OP:[";
+      if (tk == "OP:)") { openTk <- "OP:("; } else if (tk == "OP:}") { openTk <- "OP:{"; };
+      mut depth : Int := 1;
+      p <- p - 1;
+      while (p >= 0 && depth > 0) {
+        c := listGet{toks, p};
+        if (c == tk) { depth <- depth + 1; }
+        else if (c == openTk) { depth <- depth - 1; };
+        if (depth > 0) { p <- p - 1; };
+      };
+      if (p > 0 && strStartsWith{listGet{toks, p - 1}, "ID:"} && (tk == "OP:}" || tk == "OP:]")) {
+        p <- p - 1;
+      };
+    };
+    // Walk back through member chains `a.b.c`
+    while (p >= 2 && listGet{toks, p - 1} == "OP:." && strStartsWith{listGet{toks, p - 2}, "ID:"}) {
+      p <- p - 2;
+    };
+    // Include unary `-` if preceded by an operator/delimiter
+    if (p > 0 && listGet{toks, p - 1} == "OP:-") {
+      prev2 := elTokAt{toks, p - 2};
+      if (prev2 == "OP:(" || prev2 == "OP:{" || prev2 == "OP:," || prev2 == "OP::=" || prev2 == "OP:<-" || prev2 == "OP:;") {
+        p <- p - 1;
+      };
+    };
+    return p;
+  };
+
+  // Find exclusive end index of an operand starting at `startIdx`
+  elNextOperandEnd : (toks : List<String>, startIdx : Int) -> Int := {
+    n := listLen{toks};
+    mut p : Int := startIdx;
+    if (p >= n) { return n; };
+    if (listGet{toks, p} == "OP:-" || listGet{toks, p} == "OP:!") {
+      p <- p + 1;
+    };
+    if (p >= n) { return n; };
+    tk := listGet{toks, p};
+    if (tk == "OP:(") {
+      p <- elFindMatch{toks, p, "OP:(", "OP:)"} + 1;
+    } else if (tk == "OP:{") {
+      p <- elFindMatch{toks, p, "OP:{", "OP:}"} + 1;
+    } else {
+      p <- p + 1;
+    };
+    // Consume postfix calls `{...}`, indexing `[...]`, and member access `.field`
+    mut more : Bool := true;
+    while (more && p < n) {
+      nt := listGet{toks, p};
+      if (nt == "OP:{") {
+        p <- elFindMatch{toks, p, "OP:{", "OP:}"} + 1;
+      } else if (nt == "OP:[") {
+        p <- elFindMatch{toks, p, "OP:[", "OP:]"} + 1;
+      } else if (nt == "OP:." && p + 1 < n && strStartsWith{listGet{toks, p + 1}, "ID:"}) {
+        p <- p + 2;
+      } else {
+        more <- false;
+      };
+    };
+    return p;
+  };
+
+  elabNotationsPass : (toks : List<String>) -> ElabResult := {
+    n := listLen{toks};
+    mut ruleKinds := listEmptyStr{};
+    mut ruleSyms := listEmptyStr{};
+    mut ruleTargets := listEmptyStr{};
+    mut stripped := listEmptyStr{};
+
+    // Step 1: Collect `notation` declarations and strip them
+    mut i : Int := 0;
+    while (i < n) {
+      tk := listGet{toks, i};
+      mut isNot : Bool := false;
+      mut startI : Int := i;
+      if (tk == "KW:notation") {
+        isNot <- true;
+        startI <- i + 1;
+      } else if (tk == "KW:local" && elTokAt{toks, i + 1} == "KW:notation") {
+        isNot <- true;
+        startI <- i + 2;
+      };
+
+      if (isNot) {
+        mut p : Int := startI;
+        // Parse optional `<x : Type1, y : Type2>` metavar types
+        mut mvTy1 := "";
+        mut mvTy2 := "";
+        if (elTokAt{toks, p} == "OP:<") {
+          mut depth : Int := 1;
+          p <- p + 1;
+          mut mvCount : Int := 0;
+          while (p < n && depth > 0) {
+            tkM := listGet{toks, p};
+            if (tkM == "OP:<") { depth <- depth + 1; }
+            else if (tkM == "OP:>") { depth <- depth - 1; }
+            else if (depth == 1 && tkM == "OP::" && strStartsWith{elTokAt{toks, p + 1}, "ID:"}) {
+              mty := elVal{listGet{toks, p + 1}};
+              if (mvCount == 0) { mvTy1 <- mty; }
+              else if (mvCount == 1) { mvTy2 <- mty; };
+              mvCount <- mvCount + 1;
+            };
+            p <- p + 1;
+          };
+        };
+        // Target function name: `target{a, b}`
+        targetName := elVal{elTokAt{toks, p}};
+        p <- p + 1;
+        if (elTokAt{toks, p} == "OP:{") {
+          p <- elFindMatch{toks, p, "OP:{", "OP:}"} + 1;
+        };
+        // Skip `=`
+        if (elTokAt{toks, p} == "OP:=") { p <- p + 1; };
+        patStart := p;
+        while (p < n && listGet{toks, p} != "OP:;") {
+          p <- p + 1;
+        };
+        patEnd := p;
+        patLen := patEnd - patStart;
+
+        if (patLen == 3 && listGet{toks, patStart} == "OP:|" && listGet{toks, patStart + 2} == "OP:|") {
+          ruleKinds <- listPush{ruleKinds, "CIRC1"};
+          ruleSyms <- listPush{ruleSyms, "OP:|"};
+          ruleTargets <- listPush{ruleTargets, targetName};
+        } else if (patLen == 3 && listGet{toks, patStart} == "OP:‖" && listGet{toks, patStart + 2} == "OP:‖") {
+          ruleKinds <- listPush{ruleKinds, "CIRC1"};
+          ruleSyms <- listPush{ruleSyms, "OP:‖"};
+          ruleTargets <- listPush{ruleTargets, targetName};
+        } else if (patLen == 5 && listGet{toks, patStart} == "OP:⟨" && listGet{toks, patStart + 4} == "OP:⟩") {
+          ruleKinds <- listPush{ruleKinds, "CIRC2"};
+          ruleSyms <- listPush{ruleSyms, "OP:⟨"};
+          ruleTargets <- listPush{ruleTargets, targetName};
+        } else if (patLen == 5 && listGet{toks, patStart + 1} == "OP:^" && listGet{toks, patStart + 2} == "OP:{" && listGet{toks, patStart + 4} == "OP:}") {
+          ruleKinds <- listPush{ruleKinds, "SUP"};
+          ruleSyms <- listPush{ruleSyms, "OP:^"};
+          ruleTargets <- listPush{ruleTargets, targetName};
+        } else if (patLen == 5 && listGet{toks, patStart + 1} == "OP:_" && listGet{toks, patStart + 2} == "OP:{" && listGet{toks, patStart + 4} == "OP:}") {
+          ruleKinds <- listPush{ruleKinds, "SUB"};
+          ruleSyms <- listPush{ruleSyms, "OP:_"};
+          ruleTargets <- listPush{ruleTargets, targetName};
+        } else if (patLen == 3 && strStartsWith{listGet{toks, patStart + 1}, "OP:"}) {
+          opTk := listGet{toks, patStart + 1};
+          isCoreOp := opTk == "OP:+" || opTk == "OP:-" || opTk == "OP:*" || opTk == "OP:/";
+          if (isCoreOp && strLen{mvTy1} > 0 && mvTy1 != "Term" && strLen{mvTy2} > 0 && mvTy2 != "Term") {
+            // Emit type-directed Core operator overload directive for typecheck.dk & codegen.dk
+            stripped <- listPush{stripped, "OP:@"};
+            stripped <- listPush{stripped, "ID:op_overload"};
+            stripped <- listPush{stripped, "OP:("};
+            stripped <- listPush{stripped, strConcat{"ID:", targetName}};
+            stripped <- listPush{stripped, "OP:,"};
+            stripped <- listPush{stripped, strConcat{"STR:", elVal{opTk}}};
+            stripped <- listPush{stripped, "OP:,"};
+            stripped <- listPush{stripped, strConcat{"ID:", mvTy1}};
+            stripped <- listPush{stripped, "OP:,"};
+            stripped <- listPush{stripped, strConcat{"ID:", mvTy2}};
+            stripped <- listPush{stripped, "OP:)"};
+            stripped <- listPush{stripped, "OP:;"};
+          } else {
+            ruleKinds <- listPush{ruleKinds, "INFIX"};
+            ruleSyms <- listPush{ruleSyms, opTk};
+            ruleTargets <- listPush{ruleTargets, targetName};
+          };
+        };
+
+        i <- patEnd;
+        if (elTokAt{toks, i} == "OP:;") { i <- i + 1; };
+      } else {
+        stripped <- listPush{stripped, tk};
+        i <- i + 1;
+      };
+    };
+
+    mut cur := stripped;
+    numRules := listLen{ruleKinds};
+    if (numRules > 0) {
+      mut pass : Int := 0;
+      mut anyChange : Bool := true;
+      while (pass < 8 && anyChange) {
+        anyChange <- false;
+
+        // 2a: Circumfix `|e|`, `‖e‖`, `⟨a, b⟩`
+        mut next1 := listEmptyStr{};
+        cn := listLen{cur};
+        mut k : Int := 0;
+        while (k < cn) {
+          tk := listGet{cur, k};
+          mut handled : Bool := false;
+          mut r : Int := 0;
+          while (r < numRules && !handled) {
+            rk := listGet{ruleKinds, r};
+            rs := listGet{ruleSyms, r};
+            rt := listGet{ruleTargets, r};
+            if ((rk == "CIRC1" || rk == "CIRC2") && tk == rs) {
+              mut closeTk := rs;
+              if (rs == "OP:⟨") { closeTk <- "OP:⟩"; };
+              mut q : Int := k + 1;
+              mut depth : Int := 0;
+              mut closePos : Int := -1;
+              while (q < cn && closePos < 0) {
+                qt := listGet{cur, q};
+                if (qt == "OP:(" || qt == "OP:{" || qt == "OP:[") { depth <- depth + 1; }
+                else if (qt == "OP:)" || qt == "OP:}" || qt == "OP:]") { depth <- depth - 1; }
+                else if (depth == 0 && qt == closeTk) { closePos <- q; };
+                q <- q + 1;
+              };
+              if (closePos > k) {
+                next1 <- listPush{next1, strConcat{"ID:", rt}};
+                next1 <- listPush{next1, "OP:{"};
+                mut m : Int := k + 1;
+                while (m < closePos) {
+                  next1 <- listPush{next1, listGet{cur, m}};
+                  m <- m + 1;
+                };
+                next1 <- listPush{next1, "OP:}"};
+                k <- closePos + 1;
+                handled <- true;
+                anyChange <- true;
+              };
+            };
+            r <- r + 1;
+          };
+          if (!handled) {
+            next1 <- listPush{next1, tk};
+            k <- k + 1;
+          };
+        };
+        cur <- next1;
+
+        // 2b: Scripts `x^{k}` and `v_{i}`
+        mut supTarget := "";
+        mut subTarget := "";
+        mut r2 : Int := 0;
+        while (r2 < numRules) {
+          if (listGet{ruleKinds, r2} == "SUP") { supTarget <- listGet{ruleTargets, r2}; };
+          if (listGet{ruleKinds, r2} == "SUB") { subTarget <- listGet{ruleTargets, r2}; };
+          r2 <- r2 + 1;
+        };
+        if (strLen{supTarget} > 0 || strLen{subTarget} > 0) {
+          mut next2 := listEmptyStr{};
+          cn2 := listLen{cur};
+          mut k2 : Int := 0;
+          while (k2 < cn2) {
+            tk := listGet{cur, k2};
+            mut scriptTgt := "";
+            if (tk == "OP:^" && elTokAt{cur, k2 + 1} == "OP:{" && strLen{supTarget} > 0) {
+              scriptTgt <- supTarget;
+            } else if (tk == "OP:_" && elTokAt{cur, k2 + 1} == "OP:{" && strLen{subTarget} > 0) {
+              scriptTgt <- subTarget;
+            };
+            if (strLen{scriptTgt} > 0 && listLen{next2} > 0) {
+              baseStart := elPrevOperandStart{next2, listLen{next2}};
+              baseSer := elJoinSlice{next2, baseStart, listLen{next2}};
+              // Trim base tokens from next2
+              mut trimmed := listEmptyStr{};
+              mut ti : Int := 0;
+              while (ti < baseStart) {
+                trimmed <- listPush{trimmed, listGet{next2, ti}};
+                ti <- ti + 1;
+              };
+              closeBrace := elFindMatch{cur, k2 + 1, "OP:{", "OP:}"};
+              trimmed <- listPush{trimmed, strConcat{"ID:", scriptTgt}};
+              trimmed <- listPush{trimmed, "OP:{"};
+              trimmed <- elPushSerialized{trimmed, baseSer};
+              trimmed <- listPush{trimmed, "OP:,"};
+              mut si : Int := k2 + 2;
+              while (si < closeBrace) {
+                trimmed <- listPush{trimmed, listGet{cur, si}};
+                si <- si + 1;
+              };
+              trimmed <- listPush{trimmed, "OP:}"};
+              next2 <- trimmed;
+              k2 <- closeBrace + 1;
+              anyChange <- true;
+            } else {
+              next2 <- listPush{next2, tk};
+              k2 <- k2 + 1;
+            };
+          };
+          cur <- next2;
+        };
+
+        // 2c: Custom infix `a OP b`
+        mut next3 := listEmptyStr{};
+        cn3 := listLen{cur};
+        mut k3 : Int := 0;
+        while (k3 < cn3) {
+          tk := listGet{cur, k3};
+          mut infTarget := "";
+          mut r3 : Int := 0;
+          while (r3 < numRules && strLen{infTarget} == 0) {
+            if (listGet{ruleKinds, r3} == "INFIX" && listGet{ruleSyms, r3} == tk) {
+              infTarget <- listGet{ruleTargets, r3};
+            };
+            r3 <- r3 + 1;
+          };
+          if (strLen{infTarget} > 0 && listLen{next3} > 0 && k3 + 1 < cn3) {
+            lhsStart := elPrevOperandStart{next3, listLen{next3}};
+            lhsSer := elJoinSlice{next3, lhsStart, listLen{next3}};
+            rhsEnd := elNextOperandEnd{cur, k3 + 1};
+            mut trimmed := listEmptyStr{};
+            mut ti : Int := 0;
+            while (ti < lhsStart) {
+              trimmed <- listPush{trimmed, listGet{next3, ti}};
+              ti <- ti + 1;
+            };
+            trimmed <- listPush{trimmed, strConcat{"ID:", infTarget}};
+            trimmed <- listPush{trimmed, "OP:{"};
+            trimmed <- elPushSerialized{trimmed, lhsSer};
+            trimmed <- listPush{trimmed, "OP:,"};
+            mut ri : Int := k3 + 1;
+            while (ri < rhsEnd) {
+              trimmed <- listPush{trimmed, listGet{cur, ri}};
+              ri <- ri + 1;
+            };
+            trimmed <- listPush{trimmed, "OP:}"};
+            next3 <- trimmed;
+            k3 <- rhsEnd;
+            anyChange <- true;
+          } else {
+            next3 <- listPush{next3, tk};
+            k3 <- k3 + 1;
+          };
+        };
+        cur <- next3;
+        pass <- pass + 1;
+      };
+    };
+
+    // Reject any remaining un-elaborated custom Unicode operators
+    fnLen := listLen{cur};
+    mut ci : Int := 0;
+    while (ci < fnLen) {
+      tk := listGet{cur, ci};
+      if (elIsCustomOpTok{tk}) {
+        return ElabResult{cur, strConcat{"error[E5005]: unknown or non-infix Core operator '", strConcat{elVal{tk}, "'"}}};
+      };
+      ci <- ci + 1;
+    };
+
+    return ElabResult{cur, ""};
+  };
+
+  // =========================================================================
+  // Pass 3: Generic Function Monomorphization & Tuple Lowering
+  // =========================================================================
+
+  elSplitCsvStr : (csv : String) -> List<String> := {
+    mut res := listEmptyStr{};
+    n := strLen{csv};
+    if (n == 0) { return res; };
+    mut start : Int := 0;
+    mut i : Int := 0;
+    while (i <= n) {
+      if (i == n || strCharAt{csv, i} == ",") {
+        if (i > start) {
+          res <- listPush{res, strSlice{csv, start, i}};
+        };
+        start <- i + 1;
+      };
+      i <- i + 1;
+    };
+    return res;
+  };
+
+  elSubstituteTypeVars : (serToks : String, tparams : List<String>, targs : List<String>, tupleStructName : String) -> List<String> := {
+    raw := elPushSerialized{listEmptyStr{}, serToks};
+    n := listLen{raw};
+    mut res := listEmptyStr{};
+    mut i : Int := 0;
+    while (i < n) {
+      tk := listGet{raw, i};
+      if (tk == "ID:Tuple" && strLen{tupleStructName} > 0 && elTokAt{raw, i + 1} == "OP:{") {
+        res <- listPush{res, strConcat{"ID:", tupleStructName}};
+      } else if (strStartsWith{tk, "ID:"}) {
+        nm := elVal{tk};
+        idx := elFindInList{tparams, nm};
+        if (idx >= 0 && idx < listLen{targs}) {
+          res <- listPush{res, strConcat{"ID:", listGet{targs, idx}}};
+        } else {
+          res <- listPush{res, tk};
+        };
+      } else {
+        res <- listPush{res, tk};
+      };
+      i <- i + 1;
+    };
+    return res;
+  };
+
+  // Infer concrete type of a single call argument token slice
+  elInferArgType : (toks : List<String>, start : Int, end : Int, varTypes : String) -> String := {
+    if (start >= end) { return "Int64"; };
+    tk := listGet{toks, start};
+    if (strStartsWith{tk, "INT:"}) { return "Int64"; };
+    if (strStartsWith{tk, "FLT:"}) { return "Float64"; };
+    if (strStartsWith{tk, "STR:"}) { return "String"; };
+    if (tk == "KW:true" || tk == "KW:false") { return "Bool"; };
+    if (tk == "OP:-" && start + 1 < end) {
+      return elInferArgType{toks, start + 1, end, varTypes};
+    };
+    if (strStartsWith{tk, "ID:"}) {
+      nm := elVal{tk};
+      // Struct constructor `Box{...}`
+      if (start + 1 < end && listGet{toks, start + 1} == "OP:{") {
+        firstCh := strCharAt{nm, 0};
+        if (strIndexOf{"ABCDEFGHIJKLMNOPQRSTUVWXYZ", firstCh} >= 0) {
+          return nm;
+        };
+      };
+      // Lookup variable type in `;name=Type;`
+      key := strConcat{";", strConcat{nm, "="}};
+      pos := strIndexOf{varTypes, key};
+      if (pos >= 0) {
+        vs := pos + strLen{key};
+        rest := strSlice{varTypes, vs, strLen{varTypes}};
+        semi := strIndexOf{rest, ";"};
+        if (semi >= 0) { return strSlice{rest, 0, semi}; };
+      };
+    };
+    return "Int64";
+  };
+
+  elabGenericsPass : (toks : List<String>) -> ElabResult := {
+    n := listLen{toks};
+    mut genNames := listEmptyStr{};
+    mut genTParamsCsv := listEmptyStr{};
+    mut genParamTypesCsv := listEmptyStr{};
+    mut genParamsSer := listEmptyStr{};
+    mut genRetSer := listEmptyStr{};
+    mut genBodySer := listEmptyStr{};
+    mut stripped := listEmptyStr{};
+
+    // Step 1: Collect generic function templates `name<T1, T2> : (params) -> ret := { body };`
+    mut i : Int := 0;
+    while (i < n) {
+      mut p : Int := i;
+      if (elTokAt{toks, p} == "OP:@" && strStartsWith{elTokAt{toks, p + 1}, "ID:"}) {
+        p <- p + 2;
+      };
+      if (strStartsWith{elTokAt{toks, p}, "ID:"} && elTokAt{toks, p + 1} == "OP:<") {
+        // Scan type params `<T1, T2>`
+        fname := elVal{listGet{toks, p}};
+        mut q : Int := p + 2;
+        mut tpCsv := "";
+        mut validGen : Bool := true;
+        while (q < n && listGet{toks, q} != "OP:>" && validGen) {
+          if (strStartsWith{listGet{toks, q}, "ID:"}) {
+            if (strLen{tpCsv} > 0) { tpCsv <- strConcat{tpCsv, ","}; };
+            tpCsv <- strConcat{tpCsv, elVal{listGet{toks, q}}};
+            q <- q + 1;
+            if (elTokAt{toks, q} == "OP:,") { q <- q + 1; };
+          } else {
+            validGen <- false;
+          };
+        };
+        if (validGen && elTokAt{toks, q} == "OP:>" && elTokAt{toks, q + 1} == "OP::" && elTokAt{toks, q + 2} == "OP:(") {
+          pClose := elFindMatch{toks, q + 2, "OP:(", "OP:)"};
+          if (elTokAt{toks, pClose + 1} == "OP:->") {
+            retStart := pClose + 2;
+            mut rEnd : Int := retStart;
+            while (rEnd < n && listGet{toks, rEnd} != "OP::=") {
+              rEnd <- rEnd + 1;
+            };
+            if (elTokAt{toks, rEnd} == "OP::=" && elTokAt{toks, rEnd + 1} == "OP:{") {
+              bClose := elFindMatch{toks, rEnd + 1, "OP:{", "OP:}"};
+              // Extract declared parameter type names for omitted-type-arg inference
+              mut ptCsv := "";
+              mut pi : Int := q + 3;
+              while (pi < pClose) {
+                if (listGet{toks, pi} == "OP::" && pi + 1 < pClose) {
+                  if (strLen{ptCsv} > 0) { ptCsv <- strConcat{ptCsv, ","}; };
+                  ptCsv <- strConcat{ptCsv, elVal{listGet{toks, pi + 1}}};
+                };
+                pi <- pi + 1;
+              };
+              genNames <- listPush{genNames, fname};
+              genTParamsCsv <- listPush{genTParamsCsv, tpCsv};
+              genParamTypesCsv <- listPush{genParamTypesCsv, ptCsv};
+              genParamsSer <- listPush{genParamsSer, elJoinSlice{toks, q + 2, pClose + 1}};
+              genRetSer <- listPush{genRetSer, elJoinSlice{toks, retStart, rEnd}};
+              genBodySer <- listPush{genBodySer, elJoinSlice{toks, rEnd + 1, bClose + 1}};
+              i <- bClose + 1;
+              if (elTokAt{toks, i} == "OP:;") { i <- i + 1; };
+            } else {
+              stripped <- listPush{stripped, listGet{toks, i}};
+              i <- i + 1;
+            };
+          } else {
+            stripped <- listPush{stripped, listGet{toks, i}};
+            i <- i + 1;
+          };
+        } else {
+          stripped <- listPush{stripped, listGet{toks, i}};
+          i <- i + 1;
+        };
+      } else {
+        stripped <- listPush{stripped, listGet{toks, i}};
+        i <- i + 1;
+      };
+    };
+
+    // Step 2: Instantiate generic call sites & lower tuple destructuring `a, b : T := rhs;`
+    mut emittedDefs := listEmptyStr{};
+    mut emittedFnsSet := ";";
+    mut emittedTuplesSet := ";";
+    mut bodyOut := listEmptyStr{};
+    mut varTypes := ";";
+    mut tupCounter : Int := 0;
+
+    sn := listLen{stripped};
+    mut j : Int := 0;
+    while (j < sn) {
+      tk := listGet{stripped, j};
+
+      // Track variable type annotations (`x : Type := ...`) for inference
+      if (strStartsWith{tk, "ID:"} && elTokAt{stripped, j + 1} == "OP::" && strStartsWith{elTokAt{stripped, j + 2}, "ID:"}) {
+        varTypes <- strConcat{varTypes, strConcat{elVal{tk}, strConcat{"=", strConcat{elVal{listGet{stripped, j + 2}}, ";"}}}};
+      };
+
+      // Tuple multi-bind: `a, b : T := <rhs>;` or `a, b := <rhs>;` (only at statement start!)
+      prevTk := elTokAt{stripped, j - 1};
+      atStmtStart := j == 0 || prevTk == "OP:;" || prevTk == "OP:{";
+      isTypedTup := elTokAt{stripped, j + 3} == "OP::" && strStartsWith{elTokAt{stripped, j + 4}, "ID:"} && elTokAt{stripped, j + 5} == "OP::=";
+      isUntypedTup := elTokAt{stripped, j + 3} == "OP::=";
+      if (atStmtStart && strStartsWith{tk, "ID:"} && elTokAt{stripped, j + 1} == "OP:," && strStartsWith{elTokAt{stripped, j + 2}, "ID:"} &&
+          (isTypedTup || isUntypedTup)) {
+        v1 := elVal{tk};
+        v2 := elVal{listGet{stripped, j + 2}};
+        mut tyTok := "";
+        mut rhsStart : Int := j + 4;
+        if (elTokAt{stripped, j + 3} == "OP::") {
+          tyTok <- elTokAt{stripped, j + 4};
+          rhsStart <- j + 6;
+        };
+        mut rhsEnd : Int := rhsStart;
+        // Cleanly find rhsEnd without break workaround
+        mut d2 : Int := 0;
+        mut foundSemi : Bool := false;
+        while (rhsEnd < sn && !foundSemi) {
+          rt := listGet{stripped, rhsEnd};
+          if (rt == "OP:{" || rt == "OP:(" || rt == "OP:[") { d2 <- d2 + 1; }
+          else if (rt == "OP:}" || rt == "OP:)" || rt == "OP:]") { d2 <- d2 - 1; }
+          else if (d2 == 0 && rt == "OP:;") { foundSemi <- true; };
+          if (!foundSemi) { rhsEnd <- rhsEnd + 1; };
+        };
+
+        tupVar := strConcat{"__tup_", intToStr{tupCounter}};
+        tupCounter <- tupCounter + 1;
+        bodyOut <- listPush{bodyOut, strConcat{"ID:", tupVar}};
+        bodyOut <- listPush{bodyOut, "OP::="};
+        // Re-scan rhs slice for any generic calls inside it!
+        mut rhsSlice := listEmptyStr{};
+        mut ri : Int := rhsStart;
+        while (ri < rhsEnd) {
+          rhsSlice <- listPush{rhsSlice, listGet{stripped, ri}};
+          ri <- ri + 1;
+        };
+        // Push rhs directly (generic calls will be caught in a second mini-pass or right here)
+        // Actually, let's handle generic calls on the fly by NOT skipping past rhsStart — instead emit `a, b` AFTER rhs!
+        // Simpler: emit `__tup_N :=` and remember pending destructuring at the `;`!
+        // Even cleaner: run tuple destructuring as a dedicated tiny pre-step or post-step!
+        // Let's push rhs tokens now and run generic call substitution on `bodyOut` right after!
+        mut rk : Int := 0;
+        while (rk < listLen{rhsSlice}) {
+          bodyOut <- listPush{bodyOut, listGet{rhsSlice, rk}};
+          rk <- rk + 1;
+        };
+        bodyOut <- listPush{bodyOut, "OP:;"};
+        // Emit `v1 [: T] := __tup_N._0;`
+        bodyOut <- listPush{bodyOut, strConcat{"ID:", v1}};
+        if (strLen{tyTok} > 0) {
+          bodyOut <- listPush{bodyOut, "OP::"};
+          bodyOut <- listPush{bodyOut, tyTok};
+        };
+        bodyOut <- listPush{bodyOut, "OP::="};
+        bodyOut <- listPush{bodyOut, strConcat{"ID:", tupVar}};
+        bodyOut <- listPush{bodyOut, "OP:."};
+        bodyOut <- listPush{bodyOut, "ID:_0"};
+        bodyOut <- listPush{bodyOut, "OP:;"};
+        // Emit `v2 [: T] := __tup_N._1;`
+        bodyOut <- listPush{bodyOut, strConcat{"ID:", v2}};
+        if (strLen{tyTok} > 0) {
+          bodyOut <- listPush{bodyOut, "OP::"};
+          bodyOut <- listPush{bodyOut, tyTok};
+        };
+        bodyOut <- listPush{bodyOut, "OP::="};
+        bodyOut <- listPush{bodyOut, strConcat{"ID:", tupVar}};
+        bodyOut <- listPush{bodyOut, "OP:."};
+        bodyOut <- listPush{bodyOut, "ID:_1"};
+        bodyOut <- listPush{bodyOut, "OP:;"};
+        j <- rhsEnd + 1;
+      } else {
+        bodyOut <- listPush{bodyOut, tk};
+        j <- j + 1;
+      };
+    };
+
+    if (listLen{genNames} == 0) {
+      return ElabResult{bodyOut, ""};
+    };
+
+    // Step 3: Rewrite all generic call sites (up to 4 passes for nested `id{id{456}}`)
+    mut cur := bodyOut;
+    mut gpass : Int := 0;
+    mut gChanged : Bool := true;
+    while (gpass < 4 && gChanged) {
+      gChanged <- false;
+      mut nextBody := listEmptyStr{};
+      bn := listLen{cur};
+      mut k : Int := 0;
+      while (k < bn) {
+        tk := listGet{cur, k};
+        if (strStartsWith{tk, "ID:"}) {
+          cname := elVal{tk};
+          gidx := elFindInList{genNames, cname};
+          if (gidx >= 0 && (elTokAt{cur, k + 1} == "OP:<" || elTokAt{cur, k + 1} == "OP:{")) {
+            tparams := elSplitCsvStr{listGet{genTParamsCsv, gidx}};
+            mut targs := listEmptyStr{};
+            mut bracePos : Int := k + 1;
+            if (elTokAt{cur, k + 1} == "OP:<") {
+              mut q : Int := k + 2;
+              while (q < bn && listGet{cur, q} != "OP:>") {
+                if (strStartsWith{listGet{cur, q}, "ID:"}) {
+                  targs <- listPush{targs, elVal{listGet{cur, q}}};
+                };
+                q <- q + 1;
+              };
+              bracePos <- q + 1;
+              if (listLen{targs} != listLen{tparams}) {
+                return ElabResult{cur, strConcat{"error[E4030]: wrong number of generic type arguments for '", strConcat{cname, "'"}}};
+              };
+            } else {
+              // Omitted type arguments: infer from call arguments
+              closeB := elFindMatch{cur, bracePos, "OP:{", "OP:}"};
+              // Split call arguments at top-level commas
+              mut argTypes := listEmptyStr{};
+              mut aStart : Int := bracePos + 1;
+              mut aq : Int := bracePos + 1;
+              mut adepth : Int := 0;
+              while (aq <= closeB) {
+                at := elTokAt{cur, aq};
+                if (aq == closeB || (adepth == 0 && at == "OP:,")) {
+                  if (aq > aStart) {
+                    argTypes <- listPush{argTypes, elInferArgType{cur, aStart, aq, varTypes}};
+                  };
+                  aStart <- aq + 1;
+                } else if (at == "OP:{" || at == "OP:(" || at == "OP:[") {
+                  adepth <- adepth + 1;
+                } else if (at == "OP:}" || at == "OP:)" || at == "OP:]") {
+                  adepth <- adepth - 1;
+                };
+                aq <- aq + 1;
+              };
+              ptypes := elSplitCsvStr{listGet{genParamTypesCsv, gidx}};
+              mut tpIdx : Int := 0;
+              while (tpIdx < listLen{tparams}) {
+                tpName := listGet{tparams, tpIdx};
+                mut solved := "";
+                mut pIdx : Int := 0;
+                while (pIdx < listLen{ptypes} && pIdx < listLen{argTypes}) {
+                  if (listGet{ptypes, pIdx} == tpName) {
+                    cand := listGet{argTypes, pIdx};
+                    if (strLen{solved} == 0) {
+                      solved <- cand;
+                    } else if (solved != cand) {
+                      return ElabResult{cur, strConcat{"error[E4061]: conflicting inferred type arguments for '", strConcat{tpName, "'"}}};
+                    };
+                  };
+                  pIdx <- pIdx + 1;
+                };
+                if (strLen{solved} == 0) { solved <- "Int64"; };
+                targs <- listPush{targs, solved};
+                tpIdx <- tpIdx + 1;
+              };
+            };
+
+            // Build mangled function name
+            mut mangled := cname;
+            mut ti : Int := 0;
+            while (ti < listLen{targs}) {
+              mangled <- strConcat{mangled, strConcat{"__", listGet{targs, ti}}};
+              ti <- ti + 1;
+            };
+
+            // Emit monomorphized function (and Tuple2 struct if return type is `A . B`) once
+            fMarker := strConcat{";", strConcat{mangled, ";"}};
+            if (strIndexOf{emittedFnsSet, fMarker} < 0) {
+              emittedFnsSet <- strConcat{emittedFnsSet, strConcat{mangled, ";"}};
+              retSub := elSubstituteTypeVars{listGet{genRetSer, gidx}, tparams, targs, ""};
+              mut tupleName := "";
+              mut finalRetToks := retSub;
+              if (listLen{retSub} == 3 && listGet{retSub, 1} == "OP:.") {
+                ta := elVal{listGet{retSub, 0}};
+                tb := elVal{listGet{retSub, 2}};
+                tupleName <- strConcat{"Tuple2__", strConcat{ta, strConcat{"__", tb}}};
+                tMarker := strConcat{";", strConcat{tupleName, ";"}};
+                if (strIndexOf{emittedTuplesSet, tMarker} < 0) {
+                  emittedTuplesSet <- strConcat{emittedTuplesSet, strConcat{tupleName, ";"}};
+                  emittedDefs <- listPush{emittedDefs, strConcat{"ID:", tupleName}};
+                  emittedDefs <- listPush{emittedDefs, "OP::="};
+                  emittedDefs <- listPush{emittedDefs, "OP:{"};
+                  emittedDefs <- listPush{emittedDefs, "ID:_0"};
+                  emittedDefs <- listPush{emittedDefs, "OP::"};
+                  emittedDefs <- listPush{emittedDefs, strConcat{"ID:", ta}};
+                  emittedDefs <- listPush{emittedDefs, "OP:;"};
+                  emittedDefs <- listPush{emittedDefs, "ID:_1"};
+                  emittedDefs <- listPush{emittedDefs, "OP::"};
+                  emittedDefs <- listPush{emittedDefs, strConcat{"ID:", tb}};
+                  emittedDefs <- listPush{emittedDefs, "OP:;"};
+                  emittedDefs <- listPush{emittedDefs, "OP:}"};
+                  emittedDefs <- listPush{emittedDefs, "OP:;"};
+                };
+                finalRetToks <- listPush{listEmptyStr{}, strConcat{"ID:", tupleName}};
+              };
+              paramSub := elSubstituteTypeVars{listGet{genParamsSer, gidx}, tparams, targs, tupleName};
+              bodySub := elSubstituteTypeVars{listGet{genBodySer, gidx}, tparams, targs, tupleName};
+
+              emittedDefs <- listPush{emittedDefs, strConcat{"ID:", mangled}};
+              emittedDefs <- listPush{emittedDefs, "OP::"};
+              mut pi2 : Int := 0;
+              while (pi2 < listLen{paramSub}) {
+                emittedDefs <- listPush{emittedDefs, listGet{paramSub, pi2}};
+                pi2 <- pi2 + 1;
+              };
+              emittedDefs <- listPush{emittedDefs, "OP:->"};
+              mut ri2 : Int := 0;
+              while (ri2 < listLen{finalRetToks}) {
+                emittedDefs <- listPush{emittedDefs, listGet{finalRetToks, ri2}};
+                ri2 <- ri2 + 1;
+              };
+              emittedDefs <- listPush{emittedDefs, "OP::="};
+              mut bi2 : Int := 0;
+              while (bi2 < listLen{bodySub}) {
+                emittedDefs <- listPush{emittedDefs, listGet{bodySub, bi2}};
+                bi2 <- bi2 + 1;
+              };
+              emittedDefs <- listPush{emittedDefs, "OP:;"};
+            };
+
+            nextBody <- listPush{nextBody, strConcat{"ID:", mangled}};
+            k <- bracePos;
+            gChanged <- true;
+          } else {
+            nextBody <- listPush{nextBody, tk};
+            k <- k + 1;
+          };
+        } else {
+          nextBody <- listPush{nextBody, tk};
+          k <- k + 1;
+        };
+      };
+      cur <- nextBody;
+      gpass <- gpass + 1;
+    };
+
+    // Splice emittedDefs right after the outer `OP:{` (and any `package ...;`)
+    if (listLen{emittedDefs} == 0) {
+      return ElabResult{cur, ""};
+    };
+    mut merged := listEmptyStr{};
+    cn := listLen{cur};
+    mut inserted : Bool := false;
+    mut m : Int := 0;
+    while (m < cn) {
+      tk := listGet{cur, m};
+      merged <- listPush{merged, tk};
+      if (!inserted && tk == "OP:{") {
+        mut d : Int := 0;
+        while (d < listLen{emittedDefs}) {
+          merged <- listPush{merged, listGet{emittedDefs, d}};
+          d <- d + 1;
+        };
+        inserted <- true;
+      };
+      m <- m + 1;
+    };
+    return ElabResult{merged, ""};
+  };
+
+
+  // =========================================================================
+  // Pass 3b: Generic Data Types (`Box<T> := { v : T; };`, `Pair<A, B> := { ... };`)
+  // =========================================================================
+
+  elabGenericStructsPass : (toks : List<String>) -> ElabResult := {
+    n := listLen{toks};
+    mut gsNames := listEmptyStr{};
+    mut gsTParamsCsv := listEmptyStr{};
+    mut gsBodySer := listEmptyStr{};
+    mut stripped := listEmptyStr{};
+
+    // Collect generic struct templates `Name<T1, T2> := { ... };`
+    mut i : Int := 0;
+    while (i < n) {
+      tk := listGet{toks, i};
+      prevTk := elTokAt{toks, i - 1};
+      atStart := i == 0 || prevTk == "OP:;" || prevTk == "OP:{";
+      if (atStart && strStartsWith{tk, "ID:"} && elTokAt{toks, i + 1} == "OP:<") {
+        sname := elVal{tk};
+        mut q : Int := i + 2;
+        mut tpCsv := "";
+        mut valid : Bool := true;
+        while (q < n && listGet{toks, q} != "OP:>" && valid) {
+          if (strStartsWith{listGet{toks, q}, "ID:"}) {
+            if (strLen{tpCsv} > 0) { tpCsv <- strConcat{tpCsv, ","}; };
+            tpCsv <- strConcat{tpCsv, elVal{listGet{toks, q}}};
+            q <- q + 1;
+            if (elTokAt{toks, q} == "OP:,") { q <- q + 1; };
+          } else {
+            valid <- false;
+          };
+        };
+        if (valid && elTokAt{toks, q} == "OP:>" && elTokAt{toks, q + 1} == "OP::=" && elTokAt{toks, q + 2} == "OP:{") {
+          closeB := elFindMatch{toks, q + 2, "OP:{", "OP:}"};
+          gsNames <- listPush{gsNames, sname};
+          gsTParamsCsv <- listPush{gsTParamsCsv, tpCsv};
+          gsBodySer <- listPush{gsBodySer, elJoinSlice{toks, q + 2, closeB + 1}};
+          i <- closeB + 1;
+          if (elTokAt{toks, i} == "OP:;") { i <- i + 1; };
+        } else {
+          stripped <- listPush{stripped, tk};
+          i <- i + 1;
+        };
+      } else {
+        stripped <- listPush{stripped, tk};
+        i <- i + 1;
+      };
+    };
+
+    if (listLen{gsNames} == 0) {
+      return ElabResult{stripped, ""};
+    };
+
+    // Monomorphize every `Name<Type1, Type2>` reference & constructor
+    mut emittedStructs := listEmptyStr{};
+    mut emittedSet := ";";
+    mut bodyOut := listEmptyStr{};
+    sn := listLen{stripped};
+    mut j : Int := 0;
+    while (j < sn) {
+      tk := listGet{stripped, j};
+      if (strStartsWith{tk, "ID:"} && elTokAt{stripped, j + 1} == "OP:<") {
+        sname := elVal{tk};
+        gidx := elFindInList{gsNames, sname};
+        if (gidx >= 0) {
+          tparams := elSplitCsvStr{listGet{gsTParamsCsv, gidx}};
+          mut targs := listEmptyStr{};
+          mut q : Int := j + 2;
+          while (q < sn && listGet{stripped, q} != "OP:>") {
+            if (strStartsWith{listGet{stripped, q}, "ID:"}) {
+              targs <- listPush{targs, elVal{listGet{stripped, q}}};
+            };
+            q <- q + 1;
+          };
+          if (listLen{targs} != listLen{tparams}) {
+            return ElabResult{stripped, strConcat{"error[E4030]: wrong number of generic type arguments for struct '", strConcat{sname, "'"}}};
+          };
+          mut mangled := sname;
+          mut ti : Int := 0;
+          while (ti < listLen{targs}) {
+            mangled <- strConcat{mangled, strConcat{"__", listGet{targs, ti}}};
+            ti <- ti + 1;
+          };
+          marker := strConcat{";", strConcat{mangled, ";"}};
+          if (strIndexOf{emittedSet, marker} < 0) {
+            emittedSet <- strConcat{emittedSet, strConcat{mangled, ";"}};
+            bodySub := elSubstituteTypeVars{listGet{gsBodySer, gidx}, tparams, targs, ""};
+            emittedStructs <- listPush{emittedStructs, strConcat{"ID:", mangled}};
+            emittedStructs <- listPush{emittedStructs, "OP::="};
+            mut bi : Int := 0;
+            while (bi < listLen{bodySub}) {
+              emittedStructs <- listPush{emittedStructs, listGet{bodySub, bi}};
+              bi <- bi + 1;
+            };
+            emittedStructs <- listPush{emittedStructs, "OP:;"};
+          };
+          bodyOut <- listPush{bodyOut, strConcat{"ID:", mangled}};
+          j <- q + 1;
+        } else {
+          bodyOut <- listPush{bodyOut, tk};
+          j <- j + 1;
+        };
+      } else {
+        bodyOut <- listPush{bodyOut, tk};
+        j <- j + 1;
+      };
+    };
+
+    if (listLen{emittedStructs} == 0) {
+      return ElabResult{bodyOut, ""};
+    };
+    mut merged := listEmptyStr{};
+    bn := listLen{bodyOut};
+    mut inserted : Bool := false;
+    mut m : Int := 0;
+    while (m < bn) {
+      tk := listGet{bodyOut, m};
+      merged <- listPush{merged, tk};
+      if (!inserted && tk == "OP:{") {
+        mut e : Int := 0;
+        while (e < listLen{emittedStructs}) {
+          merged <- listPush{merged, listGet{emittedStructs, e}};
+          e <- e + 1;
+        };
+        inserted <- true;
+      };
+      m <- m + 1;
+    };
+    return ElabResult{merged, ""};
+  };
+
+  // =========================================================================
+  // Pass 4: Named Struct Constructor Normalization & Backtick Chain Lowering
+  // =========================================================================
+
+  elIsBinOp : (tk : String) -> Bool := {
+    tk == "OP:+" || tk == "OP:-" || tk == "OP:*" || tk == "OP:/" || tk == "OP:%" ||
+    tk == "OP:<" || tk == "OP:<=" || tk == "OP:>" || tk == "OP:>=" ||
+    tk == "OP:==" || tk == "OP:!=" || tk == "OP:&&" || tk == "OP:||";
+  };
+
+  // Normalize `Vec2{x := 3, y := 4}` -> `Vec2{3, 4}` (in declared field order)
+  elabNamedStructArgs : (toks : List<String>) -> List<String> := {
+    n := listLen{toks};
+    mut structNames := listEmptyStr{};
+    mut structFieldsCsv := listEmptyStr{};
+    mut i : Int := 0;
+    while (i + 2 < n) {
+      tk := listGet{toks, i};
+      if (strStartsWith{tk, "ID:"} && listGet{toks, i + 1} == "OP::=" && listGet{toks, i + 2} == "OP:{") {
+        closeIdx := elFindMatch{toks, i + 2, "OP:{", "OP:}"};
+        mut fcsv := "";
+        mut q : Int := i + 3;
+        while (q < closeIdx) {
+          if (strStartsWith{listGet{toks, q}, "ID:"} && elTokAt{toks, q + 1} == "OP::") {
+            if (strLen{fcsv} > 0) { fcsv <- strConcat{fcsv, ","}; };
+            fcsv <- strConcat{fcsv, elVal{listGet{toks, q}}};
+            while (q < closeIdx && listGet{toks, q} != "OP:;") { q <- q + 1; };
+          };
+          q <- q + 1;
+        };
+        if (strLen{fcsv} > 0) {
+          structNames <- listPush{structNames, elVal{tk}};
+          structFieldsCsv <- listPush{structFieldsCsv, fcsv};
+        };
+        i <- closeIdx + 1;
+      } else {
+        i <- i + 1;
+      };
+    };
+
+    if (listLen{structNames} == 0) { return toks; };
+
+    mut res := listEmptyStr{};
+    mut k : Int := 0;
+    while (k < n) {
+      tk := listGet{toks, k};
+      if (strStartsWith{tk, "ID:"} && elTokAt{toks, k + 1} == "OP:{") {
+        sidx := elFindInList{structNames, elVal{tk}};
+        if (sidx >= 0 && strStartsWith{elTokAt{toks, k + 2}, "ID:"} && elTokAt{toks, k + 3} == "OP::=") {
+          closeIdx := elFindMatch{toks, k + 1, "OP:{", "OP:}"};
+          // Parse `fname := expr` pairs
+          mut argNames := listEmptyStr{};
+          mut argVals := listEmptyStr{};
+          mut q : Int := k + 2;
+          while (q < closeIdx) {
+            if (strStartsWith{listGet{toks, q}, "ID:"} && elTokAt{toks, q + 1} == "OP::=") {
+              aname := elVal{listGet{toks, q}};
+              vStart := q + 2;
+              mut vEnd : Int := vStart;
+              mut d : Int := 0;
+              mut doneVal : Bool := false;
+              while (vEnd < closeIdx && !doneVal) {
+                vt := listGet{toks, vEnd};
+                if (vt == "OP:{" || vt == "OP:(" || vt == "OP:[") { d <- d + 1; }
+                else if (vt == "OP:}" || vt == "OP:)" || vt == "OP:]") { d <- d - 1; }
+                else if (d == 0 && vt == "OP:,") { doneVal <- true; };
+                if (!doneVal) { vEnd <- vEnd + 1; };
+              };
+              argNames <- listPush{argNames, aname};
+              argVals <- listPush{argVals, elJoinSlice{toks, vStart, vEnd}};
+              q <- vEnd + 1;
+            } else {
+              q <- q + 1;
+            };
+          };
+          declFields := elSplitCsvStr{listGet{structFieldsCsv, sidx}};
+          res <- listPush{res, tk};
+          res <- listPush{res, "OP:{"};
+          mut fi : Int := 0;
+          while (fi < listLen{declFields}) {
+            if (fi > 0) { res <- listPush{res, "OP:,"}; };
+            aidx := elFindInList{argNames, listGet{declFields, fi}};
+            if (aidx >= 0) {
+              res <- elPushSerialized{res, listGet{argVals, aidx}};
+            };
+            fi <- fi + 1;
+          };
+          res <- listPush{res, "OP:}"};
+          k <- closeIdx + 1;
+        } else {
+          res <- listPush{res, tk};
+          k <- k + 1;
+        };
+      } else {
+        res <- listPush{res, tk};
+        k <- k + 1;
+      };
+    };
+    return res;
+  };
+
+  // Replace `ID:_` with `ID:<tempName>` in a token list
+  elSubstUnderscore : (seg : List<String>, tempName : String) -> List<String> := {
+    n := listLen{seg};
+    mut res := listEmptyStr{};
+    mut i : Int := 0;
+    while (i < n) {
+      tk := listGet{seg, i};
+      if (tk == "ID:_") {
+        res <- listPush{res, strConcat{"ID:", tempName}};
+      } else {
+        res <- listPush{res, tk};
+      };
+      i <- i + 1;
+    };
+    return res;
+  };
+
+  // Lower backtick chains (`e0 ` e1 ` ...`) inside a token stream, supporting both
+  // `[PATL-TICK-003]` (`2 + 2 ` + 3`) and trailing infix operators (`2 + ` + 2 + 3`, `2 + ` 2 + 3`, `2 * ` 3 + 4`)
+  elabBackticksPass : (toks : List<String>) -> List<String> := {
+    // Quick check: if no `OP:\`` in stream, return immediately
+    n := listLen{toks};
+    mut hasTick : Bool := false;
+    mut ci : Int := 0;
+    while (ci < n && !hasTick) {
+      if (listGet{toks, ci} == "OP:`") { hasTick <- true; };
+      ci <- ci + 1;
+    };
+    if (!hasTick) { return toks; };
+
+    mut res := listEmptyStr{};
+    mut btCounter : Int := 0;
+    mut i : Int := 0;
+    while (i < n) {
+      // Find end of current expression/statement if it contains a top-level `OP:\`` before `;` / `,` / `}` / `)`
+      // Look ahead from `i` to next `;` at depth 0
+      mut stmtStart : Int := i;
+      mut stmtEnd : Int := i;
+      mut depth : Int := 0;
+      mut stmtHasTick : Bool := false;
+      mut stopScan : Bool := false;
+      while (stmtEnd < n && !stopScan) {
+        tk := listGet{toks, stmtEnd};
+        if (tk == "OP:{" || tk == "OP:(" || tk == "OP:[") {
+          if (depth == 0 && tk == "OP:{" && stmtEnd == stmtStart) {
+            // Bare `{` — advance single token
+            stopScan <- true;
+          } else {
+            depth <- depth + 1;
+          };
+        } else if (tk == "OP:}" || tk == "OP:)" || tk == "OP:]") {
+          if (depth == 0) {
+            stopScan <- true;
+          } else {
+            depth <- depth - 1;
+          };
+        } else if (depth == 0 && tk == "OP:;") {
+          stopScan <- true;
+        } else if (depth == 0 && tk == "OP:`") {
+          stmtHasTick <- true;
+        };
+        if (!stopScan) { stmtEnd <- stmtEnd + 1; };
+      };
+
+      if (!stmtHasTick) {
+        if (stmtEnd == stmtStart) {
+          res <- listPush{res, listGet{toks, stmtStart}};
+          i <- stmtStart + 1;
+        } else {
+          mut k : Int := stmtStart;
+          while (k <= stmtEnd && k < n) {
+            res <- listPush{res, listGet{toks, k}};
+            k <- k + 1;
+          };
+          i <- stmtEnd + 1;
+        };
+      } else {
+        // Check for prefix binding (`x := <expr>` or `mut x : T := <expr>` or `println{<expr>}`)
+        mut exprStart : Int := stmtStart;
+        mut exprEnd : Int := stmtEnd;
+        mut prefixEnd : Int := stmtStart;
+        mut suffixStart : Int := stmtEnd;
+        mut q : Int := stmtStart;
+        mut foundBind : Bool := false;
+        while (q < stmtEnd && !foundBind) {
+          if (listGet{toks, q} == "OP::=" || listGet{toks, q} == "OP:<-") {
+            prefixEnd <- q + 1;
+            exprStart <- q + 1;
+            foundBind <- true;
+          };
+          q <- q + 1;
+        };
+        if (!foundBind && strStartsWith{listGet{toks, stmtStart}, "ID:"} && elTokAt{toks, stmtStart + 1} == "OP:{") {
+          closeC := elFindMatch{toks, stmtStart + 1, "OP:{", "OP:}"};
+          if (closeC < stmtEnd) {
+            prefixEnd <- stmtStart + 2;
+            exprStart <- stmtStart + 2;
+            exprEnd <- closeC;
+            suffixStart <- closeC;
+          };
+        };
+
+        // Split [exprStart, exprEnd) at top-level `OP:\``
+        mut segs := listEmptyStr{};
+        mut sStart : Int := exprStart;
+        mut d2 : Int := 0;
+        mut sq : Int := exprStart;
+        while (sq <= exprEnd) {
+          st := elTokAt{toks, sq};
+          if (sq == exprEnd || (d2 == 0 && st == "OP:`")) {
+            segs <- listPush{segs, elJoinSlice{toks, sStart, sq}};
+            sStart <- sq + 1;
+          } else if (st == "OP:{" || st == "OP:(" || st == "OP:[") {
+            d2 <- d2 + 1;
+          } else if (st == "OP:}" || st == "OP:)" || st == "OP:]") {
+            d2 <- d2 - 1;
+          };
+          sq <- sq + 1;
+        };
+
+        // Desugar segments left-to-right (handling trailing infix operators right-to-left)
+        numSegs := listLen{segs};
+        mut prevVar := "";
+        mut finalExpr := listEmptyStr{};
+        mut si : Int := 0;
+        while (si < numSegs) {
+          segToks := elPushSerialized{listEmptyStr{}, listGet{segs, si}};
+          segLen := listLen{segToks};
+          hasTrailingOp := si + 1 < numSegs && segLen > 0 && elIsBinOp{listGet{segToks, segLen - 1}};
+
+          if (hasTrailingOp) {
+            // Combine chain of trailing-op segments `s_si ` s_{si+1} ` ... ` s_k`
+            mut endK : Int := si + 1;
+            mut keepGoing : Bool := true;
+            while (keepGoing && endK + 1 < numSegs) {
+              nxt := elPushSerialized{listEmptyStr{}, listGet{segs, endK}};
+              if (listLen{nxt} > 0 && elIsBinOp{listGet{nxt, listLen{nxt} - 1}}) {
+                endK <- endK + 1;
+              } else {
+                keepGoing <- false;
+              };
+            };
+            // Evaluate from `endK` back to `si`
+            mut rhsToks := elPushSerialized{listEmptyStr{}, listGet{segs, endK}};
+            // Strip leading unary `+` in RHS position (e.g. `2 + ` + 2 + 3`)
+            if (listLen{rhsToks} > 1 && listGet{rhsToks, 0} == "OP:+") {
+              mut trimmedRhs := listEmptyStr{};
+              mut rti : Int := 1;
+              while (rti < listLen{rhsToks}) {
+                trimmedRhs <- listPush{trimmedRhs, listGet{rhsToks, rti}};
+                rti <- rti + 1;
+              };
+              rhsToks <- trimmedRhs;
+            };
+            mut back : Int := endK - 1;
+            while (back >= si) {
+              btVar := strConcat{"__bt_", intToStr{btCounter}};
+              btCounter <- btCounter + 1;
+              res <- listPush{res, strConcat{"ID:", btVar}};
+              res <- listPush{res, "OP::="};
+              mut rk : Int := 0;
+              while (rk < listLen{rhsToks}) {
+                res <- listPush{res, listGet{rhsToks, rk}};
+                rk <- rk + 1;
+              };
+              res <- listPush{res, "OP:;"};
+
+              mut lhsToks := elPushSerialized{listEmptyStr{}, listGet{segs, back}};
+              if (back == si && strLen{prevVar} > 0) {
+                lhsToks <- elSubstUnderscore{lhsToks, prevVar};
+                if (listLen{lhsToks} > 0 && elIsBinOp{listGet{lhsToks, 0}}) {
+                  mut prep := listPush{listEmptyStr{}, strConcat{"ID:", prevVar}};
+                  mut pk : Int := 0;
+                  while (pk < listLen{lhsToks}) {
+                    prep <- listPush{prep, listGet{lhsToks, pk}};
+                    pk <- pk + 1;
+                  };
+                  lhsToks <- prep;
+                };
+              };
+              lhsToks <- listPush{lhsToks, strConcat{"ID:", btVar}};
+              rhsToks <- lhsToks;
+              back <- back - 1;
+            };
+            si <- endK + 1;
+            if (si < numSegs) {
+              prevVar <- strConcat{"__bt_", intToStr{btCounter}};
+              btCounter <- btCounter + 1;
+              res <- listPush{res, strConcat{"ID:", prevVar}};
+              res <- listPush{res, "OP::="};
+              mut rk : Int := 0;
+              while (rk < listLen{rhsToks}) {
+                res <- listPush{res, listGet{rhsToks, rk}};
+                rk <- rk + 1;
+              };
+              res <- listPush{res, "OP:;"};
+            } else {
+              finalExpr <- rhsToks;
+            };
+          } else {
+            mut curSeg := segToks;
+            if (strLen{prevVar} > 0) {
+              // Check if explicit `_` exists
+              mut hasUnder : Bool := false;
+              mut ui : Int := 0;
+              while (ui < listLen{curSeg}) {
+                if (listGet{curSeg, ui} == "ID:_") { hasUnder <- true; };
+                ui <- ui + 1;
+              };
+              if (hasUnder) {
+                curSeg <- elSubstUnderscore{curSeg, prevVar};
+              } else if (listLen{curSeg} > 0 && elIsBinOp{listGet{curSeg, 0}}) {
+                mut prep := listPush{listEmptyStr{}, strConcat{"ID:", prevVar}};
+                mut pk : Int := 0;
+                while (pk < listLen{curSeg}) {
+                  prep <- listPush{prep, listGet{curSeg, pk}};
+                  pk <- pk + 1;
+                };
+                curSeg <- prep;
+              };
+            };
+            si <- si + 1;
+            if (si < numSegs) {
+              prevVar <- strConcat{"__bt_", intToStr{btCounter}};
+              btCounter <- btCounter + 1;
+              res <- listPush{res, strConcat{"ID:", prevVar}};
+              res <- listPush{res, "OP::="};
+              mut ck : Int := 0;
+              while (ck < listLen{curSeg}) {
+                res <- listPush{res, listGet{curSeg, ck}};
+                ck <- ck + 1;
+              };
+              res <- listPush{res, "OP:;"};
+            } else {
+              finalExpr <- curSeg;
+            };
+          };
+        };
+
+        // Emit prefix + finalExpr + suffix + `;`
+        mut pk : Int := stmtStart;
+        while (pk < prefixEnd) {
+          res <- listPush{res, listGet{toks, pk}};
+          pk <- pk + 1;
+        };
+        mut fk : Int := 0;
+        while (fk < listLen{finalExpr}) {
+          res <- listPush{res, listGet{finalExpr, fk}};
+          fk <- fk + 1;
+        };
+        mut sk : Int := suffixStart;
+        while (sk <= stmtEnd && sk < n) {
+          res <- listPush{res, listGet{toks, sk}};
+          sk <- sk + 1;
+        };
+        i <- stmtEnd + 1;
+      };
+    };
+    return res;
+  };
+
+
+
+  // =========================================================================
+  // Pass 4b: `@comptime` Compile-Time Integer Expression Evaluator
+  // =========================================================================
+
+  CtEvalRes := {
+    val : Int;
+    pos : Int;
+  };
+
+  ctLookup : (tbl : String, key : String) -> String := {
+    pat := strConcat{";", strConcat{key, "="}};
+    idx := strIndexOf{tbl, pat};
+    if (idx < 0) { return ""; };
+    start := idx + strLen{pat};
+    rest := strSlice{tbl, start, strLen{tbl}};
+    semi := strIndexOf{rest, ";"};
+    if (semi < 0) { return rest; };
+    return strSlice{rest, 0, semi};
+  };
+
+  ctEvalAtom : (toks : List<String>, pos : Int, tbl : String) -> CtEvalRes := {
+    tk := elTokAt{toks, pos};
+    if (tk == "OP:(") {
+      inner := ctEvalBitOr{toks, pos + 1, tbl};
+      mut np : Int := inner.pos;
+      if (elTokAt{toks, np} == "OP:)") { np <- np + 1; };
+      return CtEvalRes{inner.val, np};
+    };
+    if (tk == "OP:-") {
+      r := ctEvalAtom{toks, pos + 1, tbl};
+      return CtEvalRes{0 - r.val, r.pos};
+    };
+    if (strStartsWith{tk, "INT:"}) {
+      return CtEvalRes{strToInt{elVal{tk}}, pos + 1};
+    };
+    if (strStartsWith{tk, "ID:"}) {
+      found := ctLookup{tbl, elVal{tk}};
+      if (strLen{found} > 0) {
+        return CtEvalRes{strToInt{found}, pos + 1};
+      };
+    };
+    return CtEvalRes{0, pos + 1};
+  };
+
+  ctEvalMul : (toks : List<String>, pos : Int, tbl : String) -> CtEvalRes := {
+    mut res := ctEvalAtom{toks, pos, tbl};
+    while (elTokAt{toks, res.pos} == "OP:*" || elTokAt{toks, res.pos} == "OP:/" || elTokAt{toks, res.pos} == "OP:%") {
+      op := elTokAt{toks, res.pos};
+      rhs := ctEvalAtom{toks, res.pos + 1, tbl};
+      mut v : Int := res.val;
+      if (op == "OP:*") { v <- v * rhs.val; }
+      else if (op == "OP:/" && rhs.val != 0) { v <- v / rhs.val; }
+      else if (op == "OP:%" && rhs.val != 0) { v <- v % rhs.val; };
+      res <- CtEvalRes{v, rhs.pos};
+    };
+    return res;
+  };
+
+  ctEvalAdd : (toks : List<String>, pos : Int, tbl : String) -> CtEvalRes := {
+    mut res := ctEvalMul{toks, pos, tbl};
+    while (elTokAt{toks, res.pos} == "OP:+" || elTokAt{toks, res.pos} == "OP:-") {
+      op := elTokAt{toks, res.pos};
+      rhs := ctEvalMul{toks, res.pos + 1, tbl};
+      mut v : Int := res.val;
+      if (op == "OP:+") { v <- v + rhs.val; } else { v <- v - rhs.val; };
+      res <- CtEvalRes{v, rhs.pos};
+    };
+    return res;
+  };
+
+  ctEvalShift : (toks : List<String>, pos : Int, tbl : String) -> CtEvalRes := {
+    mut res := ctEvalAdd{toks, pos, tbl};
+    while (elTokAt{toks, res.pos} == "OP:<<" || elTokAt{toks, res.pos} == "OP:>>") {
+      op := elTokAt{toks, res.pos};
+      rhs := ctEvalAdd{toks, res.pos + 1, tbl};
+      mut v : Int := res.val;
+      mut sh : Int := 0;
+      if (op == "OP:<<") {
+        while (sh < rhs.val) { v <- v * 2; sh <- sh + 1; };
+      } else {
+        while (sh < rhs.val) { v <- v / 2; sh <- sh + 1; };
+      };
+      res <- CtEvalRes{v, rhs.pos};
+    };
+    return res;
+  };
+
+  ctEvalBitOr : (toks : List<String>, pos : Int, tbl : String) -> CtEvalRes := {
+    return ctEvalShift{toks, pos, tbl};
+  };
+
+  elabComptimePass : (toks : List<String>) -> List<String> := {
+    n := listLen{toks};
+    mut hasCt : Bool := false;
+    mut ci : Int := 0;
+    while (ci + 1 < n && !hasCt) {
+      if (listGet{toks, ci} == "OP:@" && listGet{toks, ci + 1} == "ID:comptime") { hasCt <- true; };
+      ci <- ci + 1;
+    };
+    if (!hasCt) { return toks; };
+
+    mut tbl := ";";
+    mut res := listEmptyStr{};
+    mut i : Int := 0;
+    while (i < n) {
+      if (listGet{toks, i} == "OP:@" && elTokAt{toks, i + 1} == "ID:comptime" && strStartsWith{elTokAt{toks, i + 2}, "ID:"}) {
+        cname := elVal{listGet{toks, i + 2}};
+        mut q : Int := i + 3;
+        mut tyTok := "ID:Int";
+        if (elTokAt{toks, q} == "OP::") {
+          tyTok <- elTokAt{toks, q + 1};
+          q <- q + 2;
+        };
+        if (elTokAt{toks, q} == "OP::=") { q <- q + 1; };
+        ev := ctEvalBitOr{toks, q, tbl};
+        valStr := intToStr{ev.val};
+        tbl <- strConcat{tbl, strConcat{cname, strConcat{"=", strConcat{valStr, ";"}}}};
+        res <- listPush{res, strConcat{"ID:", cname}};
+        res <- listPush{res, "OP::"};
+        res <- listPush{res, tyTok};
+        res <- listPush{res, "OP::="};
+        res <- listPush{res, strConcat{"INT:", valStr}};
+        res <- listPush{res, "OP:;"};
+        i <- ev.pos;
+        if (elTokAt{toks, i} == "OP:;") { i <- i + 1; };
+      } else {
+        res <- listPush{res, listGet{toks, i}};
+        i <- i + 1;
+      };
+    };
+    return res;
+  };
+
+  // =========================================================================
+  // Pass 5: `for (i in start..end) { ... };` & Compound Assignments (`+=`, `-=`, `*=`, `/=`)
+  // =========================================================================
+
+  elabForAndCompoundPass : (toks : List<String>) -> List<String> := {
+    // 5a: Expand `for (v in start..end) { body }` (up to 4 nesting levels)
+    mut cur := toks;
+    mut fCounter : Int := 0;
+    mut fRound : Int := 0;
+    mut fChanged : Bool := true;
+    while (fRound < 4 && fChanged) {
+      fChanged <- false;
+      n := listLen{cur};
+      mut res := listEmptyStr{};
+      mut i : Int := 0;
+      while (i < n) {
+        isAnnotatedParFor := i >= 2 && elTokAt{cur, i - 2} == "OP:@" &&
+            (elTokAt{cur, i - 1} == "ID:parallel" || elTokAt{cur, i - 1} == "ID:simd");
+        if (!isAnnotatedParFor && listGet{cur, i} == "KW:for" && elTokAt{cur, i + 1} == "OP:(" &&
+            strStartsWith{elTokAt{cur, i + 2}, "ID:"} && elTokAt{cur, i + 3} == "KW:in") {
+          ivar := elVal{listGet{cur, i + 2}};
+          pClose := elFindMatch{cur, i + 1, "OP:(", "OP:)"};
+          // Find `OP:..` inside `(ivar in start..end)`
+          mut dotPos : Int := -1;
+          mut q : Int := i + 4;
+          mut d : Int := 0;
+          while (q < pClose && dotPos < 0) {
+            qt := listGet{cur, q};
+            if (qt == "OP:(" || qt == "OP:{" || qt == "OP:[") { d <- d + 1; }
+            else if (qt == "OP:)" || qt == "OP:}" || qt == "OP:]") { d <- d - 1; }
+            else if (d == 0 && qt == "OP:..") { dotPos <- q; };
+            q <- q + 1;
+          };
+          if (dotPos > i + 4 && elTokAt{cur, pClose + 1} == "OP:{") {
+            bClose := elFindMatch{cur, pClose + 1, "OP:{", "OP:}"};
+            iterVar := strConcat{"__for_", strConcat{ivar, strConcat{"_", intToStr{fCounter}}}};
+            endVar := strConcat{"__forend_", intToStr{fCounter}};
+            fCounter <- fCounter + 1;
+
+            // Emit: `mut __for_i_0 : Int := <start>; __forend_0 : Int := <end>; while (__for_i_0 < __forend_0) { i : Int := __for_i_0; __for_i_0 <- __for_i_0 + 1; <body> };`
+            res <- listPush{res, "KW:mut"};
+            res <- listPush{res, strConcat{"ID:", iterVar}};
+            res <- listPush{res, "OP::"};
+            res <- listPush{res, "ID:Int"};
+            res <- listPush{res, "OP::="};
+            mut si : Int := i + 4;
+            while (si < dotPos) { res <- listPush{res, listGet{cur, si}}; si <- si + 1; };
+            res <- listPush{res, "OP:;"};
+
+            res <- listPush{res, strConcat{"ID:", endVar}};
+            res <- listPush{res, "OP::"};
+            res <- listPush{res, "ID:Int"};
+            res <- listPush{res, "OP::="};
+            mut ei : Int := dotPos + 1;
+            while (ei < pClose) { res <- listPush{res, listGet{cur, ei}}; ei <- ei + 1; };
+            res <- listPush{res, "OP:;"};
+
+            res <- listPush{res, "KW:while"};
+            res <- listPush{res, "OP:("};
+            res <- listPush{res, strConcat{"ID:", iterVar}};
+            res <- listPush{res, "OP:<"};
+            res <- listPush{res, strConcat{"ID:", endVar}};
+            res <- listPush{res, "OP:)"};
+            res <- listPush{res, "OP:{"};
+            res <- listPush{res, strConcat{"ID:", ivar}};
+            res <- listPush{res, "OP::"};
+            res <- listPush{res, "ID:Int"};
+            res <- listPush{res, "OP::="};
+            res <- listPush{res, strConcat{"ID:", iterVar}};
+            res <- listPush{res, "OP:;"};
+            res <- listPush{res, strConcat{"ID:", iterVar}};
+            res <- listPush{res, "OP:<-"};
+            res <- listPush{res, strConcat{"ID:", iterVar}};
+            res <- listPush{res, "OP:+"};
+            res <- listPush{res, "INT:1"};
+            res <- listPush{res, "OP:;"};
+
+            mut bi : Int := pClose + 2;
+            while (bi < bClose) { res <- listPush{res, listGet{cur, bi}}; bi <- bi + 1; };
+            res <- listPush{res, "OP:}"};
+            res <- listPush{res, "OP:;"};
+
+            i <- bClose + 1;
+            if (elTokAt{cur, i} == "OP:;") { i <- i + 1; };
+            fChanged <- true;
+          } else {
+            res <- listPush{res, listGet{cur, i}};
+            i <- i + 1;
+          };
+        } else {
+          res <- listPush{res, listGet{cur, i}};
+          i <- i + 1;
+        };
+      };
+      cur <- res;
+      fRound <- fRound + 1;
+    };
+
+    // 5b: Expand compound assignments `lhs += rhs;` -> `lhs <- lhs + (rhs);`
+    n2 := listLen{cur};
+    mut res2 := listEmptyStr{};
+    mut k : Int := 0;
+    while (k < n2) {
+      tk := listGet{cur, k};
+      if (tk == "OP:+=" || tk == "OP:-=" || tk == "OP:*=" || tk == "OP:/=") {
+        binOp := strConcat{"OP:", strCharAt{elVal{tk}, 0}};
+        // Capture LHS from res2 back to previous `;` or `{`
+        mut lhsStart : Int := listLen{res2} - 1;
+        mut d : Int := 0;
+        mut doneL : Bool := false;
+        while (lhsStart >= 0 && !doneL) {
+          lt := listGet{res2, lhsStart};
+          if (lt == "OP:]" || lt == "OP:)" || lt == "OP:}") { d <- d + 1; }
+          else if (lt == "OP:[" || lt == "OP:(" || lt == "OP:{") {
+            if (d == 0) { doneL <- true; lhsStart <- lhsStart + 1; }
+            else { d <- d - 1; };
+          } else if (d == 0 && lt == "OP:;") {
+            doneL <- true;
+            lhsStart <- lhsStart + 1;
+          };
+          if (!doneL) { lhsStart <- lhsStart - 1; };
+        };
+        if (lhsStart < 0) { lhsStart <- 0; };
+        lhsSer := elJoinSlice{res2, lhsStart, listLen{res2}};
+        // Find RHS up to `;`
+        mut rhsEnd : Int := k + 1;
+        mut d2 : Int := 0;
+        mut doneR : Bool := false;
+        while (rhsEnd < n2 && !doneR) {
+          rt := listGet{cur, rhsEnd};
+          if (rt == "OP:{" || rt == "OP:(" || rt == "OP:[") { d2 <- d2 + 1; }
+          else if (rt == "OP:}" || rt == "OP:)" || rt == "OP:]") { d2 <- d2 - 1; }
+          else if (d2 == 0 && rt == "OP:;") { doneR <- true; };
+          if (!doneR) { rhsEnd <- rhsEnd + 1; };
+        };
+        res2 <- listPush{res2, "OP:<-"};
+        res2 <- elPushSerialized{res2, lhsSer};
+        res2 <- listPush{res2, binOp};
+        res2 <- listPush{res2, "OP:("};
+        mut ri : Int := k + 1;
+        while (ri < rhsEnd) { res2 <- listPush{res2, listGet{cur, ri}}; ri <- ri + 1; };
+        res2 <- listPush{res2, "OP:)"};
+        k <- rhsEnd;
+      } else {
+        res2 <- listPush{res2, tk};
+        k <- k + 1;
+      };
+    };
+    return res2;
+  };
+
+  // Master entry point called by `selfhost.dkc`
+  elaborateSelfhostTokens : (toks : List<String>) -> ElabResult := {
+    t1 := elabContextsPass{toks};
+    r2 := elabNotationsPass{t1};
+    if (strLen{r2.error} > 0) { return r2; };
+    r3 := elabGenericsPass{r2.toks};
+    if (strLen{r3.error} > 0) { return r3; };
+    r3b := elabGenericStructsPass{r3.toks};
+    if (strLen{r3b.error} > 0) { return r3b; };
+    t4 := elabNamedStructArgs{r3b.toks};
+    t5 := elabBackticksPass{t4};
+    t5b := elabComptimePass{t5};
+    t6 := elabForAndCompoundPass{t5b};
+    return ElabResult{t6, ""};
+  };
+}

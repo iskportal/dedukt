@@ -1,0 +1,24 @@
+DeduKt Standard Library — dedukt.gpu (Explicit Device Buffers & @kernel Host Dispatch)
+
+{
+  package dedukt.gpu;
+
+  // Device & Backend Discovery
+  deviceCount : () -> Int := { gpuDeviceCount{}; };
+  backendName : () -> String := { gpuBackendName{}; };
+
+  // Explicit Device Memory Management (`{side, ffi}`)
+  bufAllocF64 : (len : Int) -> Int := { gpuBufAllocF64{len}; };
+  bufLenF64 : (handle : Int) -> Int := { gpuBufLenF64{handle}; };
+  bufUploadF64 : (handle : Int, data : List<Float64>) -> Unit := { gpuBufUploadF64{handle, data}; };
+  bufDownloadF64 : (handle : Int) -> List<Float64> := { gpuBufDownloadF64{handle}; };
+  bufFreeF64 : (handle : Int) -> Unit := { gpuBufFreeF64{handle}; };
+
+  // 1D Data-Parallel @kernel Dispatch across Device Buffers
+  dispatch1DF64 : (kernelFn : (Float64) -> Float64, inBuf : Int, outBuf : Int) -> Unit := {
+    gpuDispatch1DF64{kernelFn, inBuf, outBuf};
+  };
+  dispatch2In1DF64 : (kernelFn : (a : Float64, b : Float64) -> Float64, inA : Int, inB : Int, outBuf : Int) -> Unit := {
+    gpuDispatch2In1DF64{kernelFn, inA, inB, outBuf};
+  };
+}

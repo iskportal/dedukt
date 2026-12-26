@@ -1,0 +1,165 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>{% if title %}{{ title|striptags|e }} — {% endif %}{{ docstitle|e }}</title>
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem('nu-theme');
+        if (saved === 'dark' || (!saved && window.matchMedia('(prefers-color-scheme: dark)').matches)) {
+          document.documentElement.setAttribute('data-theme', 'dark');
+          document.documentElement.classList.add('dark');
+        }
+      } catch (e) {}
+    })();
+  </script>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@300;400;500&family=IBM+Plex+Sans:wght@300;400;500&family=IBM+Plex+Serif:wght@300;400;500&display=swap" />
+  <link rel="stylesheet" href="{{ pathto('_static/nukleus-tokens.css', 1) }}" />
+  {%- for css in css_files %}
+  {{ css_tag(css) }}
+  {%- endfor %}
+  {%- for js in script_files %}
+  {{ js_tag(js) }}
+  {%- endfor %}
+  {%- block extrahead %}{% endblock %}
+</head>
+<body class="nu-docs-body{% if pagename.startswith('spec/') %} nu-section-spec{% elif pagename.startswith('theory/') %} nu-section-theory{% endif %}">
+  <a class="nu-skip-link" href="#nu-main-content">Skip to main content</a>
+
+  <header class="nu-docs-header" role="banner">
+    <div class="nu-docs-header__top">
+      <div class="nu-docs-header__brand">
+        <button type="button" class="nu-docs-menu-btn nu-focusable" id="nu-menu-toggle" aria-label="Toggle navigation" aria-expanded="false">
+          <span aria-hidden="true">≡</span>
+        </button>
+        <a href="{{ pathto(master_doc) }}" class="nu-docs-wordmark nu-focusable">
+          <span class="nu-docs-wordmark__flag" aria-hidden="true"></span>
+          <span class="nu-docs-wordmark__text">
+            <span class="nu-micro nu-docs-wordmark__org">DEDUKT</span>
+            <span class="nu-docs-wordmark__sub">DOCUMENTATION</span>
+          </span>
+        </a>
+        <span class="nu-docs-version nu-micro">v{{ release }} · SPEC REV 3.6</span>
+      </div>
+
+      <div class="nu-docs-header__utils">
+        <form class="nu-docs-search" action="{{ pathto('search') }}" method="get" role="search">
+          <label for="nu-search-input" class="nu-sr-only">Search documentation</label>
+          <input id="nu-search-input" type="search" name="q" placeholder="Search docs, rules, diagnostics..." class="nu-docs-search__input nu-focusable" />
+        </form>
+        <a href="{{ theme_website_url }}" class="nu-docs-extlink nu-micro nu-focusable" rel="noopener">WEBSITE ↗</a>
+        <button type="button" id="nu-theme-toggle" class="nu-docs-theme-btn nu-micro nu-focusable" aria-label="Toggle color theme">DARK</button>
+      </div>
+    </div>
+
+    <nav class="nu-docs-navrail" aria-label="Primary documentation sections">
+      <div class="nu-docs-navrail__inner">
+        <a href="{{ pathto('learn/index') }}" class="nu-docs-topnav__link nu-focusable{% if pagename.startswith('learn/') %} is-active{% endif %}"><span class="nu-micro nu-docs-topnav__idx">01</span> Learn</a>
+        <a href="{{ pathto('guide/index') }}" class="nu-docs-topnav__link nu-focusable{% if pagename.startswith('guide/') %} is-active{% endif %}"><span class="nu-micro nu-docs-topnav__idx">02</span> Language Guide</a>
+        <a href="{{ pathto('reference/index') }}" class="nu-docs-topnav__link nu-focusable{% if pagename.startswith('reference/') %} is-active{% endif %}"><span class="nu-micro nu-docs-topnav__idx">03</span> Reference</a>
+        <a href="{{ pathto('stdlib/index') }}" class="nu-docs-topnav__link nu-focusable{% if pagename.startswith('stdlib/') %} is-active{% endif %}"><span class="nu-micro nu-docs-topnav__idx">04</span> Standard Library</a>
+        <a href="{{ pathto('toolchain/index') }}" class="nu-docs-topnav__link nu-focusable{% if pagename.startswith('toolchain/') or pagename.startswith('implementation/') %} is-active{% endif %}"><span class="nu-micro nu-docs-topnav__idx">05</span> Toolchain</a>
+        <a href="{{ pathto('theory/index') }}" class="nu-docs-topnav__link nu-focusable{% if pagename.startswith('theory/') %} is-active{% endif %}"><span class="nu-micro nu-docs-topnav__idx">06</span> Theory</a>
+        <a href="{{ pathto('spec/index') }}" class="nu-docs-topnav__link nu-focusable{% if pagename.startswith('spec/') %} is-active{% endif %}"><span class="nu-micro nu-docs-topnav__idx">07</span> Specification</a>
+        <a href="{{ pathto('examples/index') }}" class="nu-docs-topnav__link nu-focusable{% if pagename.startswith('examples/') %} is-active{% endif %}"><span class="nu-micro nu-docs-topnav__idx">08</span> Examples</a>
+        <a href="{{ pathto('conformance/index') }}" class="nu-docs-topnav__link nu-focusable{% if pagename.startswith('conformance/') %} is-active{% endif %}"><span class="nu-micro nu-docs-topnav__idx">09</span> Conformance</a>
+        <a href="{{ pathto('contributing/index') }}" class="nu-docs-topnav__link nu-focusable{% if pagename.startswith('contributing/') or pagename.startswith('appendices/') %} is-active{% endif %}"><span class="nu-micro nu-docs-topnav__idx">10</span> Contributing</a>
+      </div>
+    </nav>
+  </header>
+
+  <div class="nu-docs-shell">
+    <aside class="nu-docs-sidebar" id="nu-sidebar" aria-label="Section navigation">
+      <div class="nu-docs-sidebar__inner">
+        <div class="nu-docs-sidebar__section-label nu-micro">
+          {% if pagename.startswith('learn/') %}01 · LEARN DEDUKT
+          {% elif pagename.startswith('guide/') %}02 · LANGUAGE GUIDE
+          {% elif pagename.startswith('reference/') %}03 · LANGUAGE REFERENCE
+          {% elif pagename.startswith('stdlib/') %}04 · STANDARD LIBRARY
+          {% elif pagename.startswith('toolchain/') %}05 · TOOLCHAIN
+          {% elif pagename.startswith('implementation/') %}05 · IMPLEMENTATION
+          {% elif pagename.startswith('theory/') %}06 · THEORY &amp; FOUNDATIONS
+          {% elif pagename.startswith('spec/') %}07 · NORMATIVE SPECIFICATION
+          {% elif pagename.startswith('examples/') %}08 · EXAMPLES &amp; PROJECTS
+          {% elif pagename.startswith('conformance/') %}09 · CONFORMANCE &amp; DIAGNOSTICS
+          {% elif pagename.startswith('contributing/') %}10 · CONTRIBUTING
+          {% elif pagename.startswith('appendices/') %}APPENDICES
+          {% else %}DEDUKT KNOWLEDGE SYSTEM{% endif %}
+        </div>
+        <nav class="nu-docs-navtree">
+          {{ toctree(maxdepth=3, collapse=True, includehidden=True) }}
+        </nav>
+      </div>
+    </aside>
+
+    <main id="nu-main-content" class="nu-docs-main" role="main">
+      <div class="nu-docs-breadcrumb" aria-label="Breadcrumb">
+        <a href="{{ pathto(master_doc) }}" class="nu-micro">DEDUKT</a>
+        {%- for parent in parents %}
+        <span class="nu-docs-breadcrumb__sep" aria-hidden="true">/</span>
+        <a href="{{ parent.link|e }}" class="nu-micro">{{ parent.title|striptags|e }}</a>
+        {%- endfor %}
+        {%- if title and pagename != master_doc %}
+        <span class="nu-docs-breadcrumb__sep" aria-hidden="true">/</span>
+        <span class="nu-micro nu-docs-breadcrumb__current">{{ title|striptags|e }}</span>
+        {%- endif %}
+      </div>
+
+      <article class="nu-docs-article">
+        {% block body %}{% endblock %}
+      </article>
+
+      {%- if prev or next %}
+      <nav class="nu-docs-pager" aria-label="Page navigation">
+        <div class="nu-docs-pager__prev">
+          {%- if prev %}
+          <a href="{{ prev.link|e }}" class="nu-docs-pager__link nu-focusable">
+            <span class="nu-micro">← PREVIOUS</span>
+            <span class="nu-docs-pager__title">{{ prev.title|striptags|e }}</span>
+          </a>
+          {%- endif %}
+        </div>
+        <div class="nu-docs-pager__next">
+          {%- if next %}
+          <a href="{{ next.link|e }}" class="nu-docs-pager__link nu-focusable">
+            <span class="nu-micro">NEXT →</span>
+            <span class="nu-docs-pager__title">{{ next.title|striptags|e }}</span>
+          </a>
+          {%- endif %}
+        </div>
+      </nav>
+      {%- endif %}
+
+      <footer class="nu-docs-footer" role="contentinfo">
+        <div class="nu-docs-footer__colophon nu-micro">
+          DEDUKT {{ release }} · SPEC {{ theme_spec_version }} · NUKLEUS DESIGN SYSTEM
+        </div>
+        <div class="nu-docs-footer__links nu-micro">
+          <a href="{{ theme_website_url }}" rel="noopener">WEBSITE</a>
+          <a href="{{ pathto('theory/index') }}">THEORY</a>
+          <a href="{{ pathto('spec/index') }}">SPECIFICATION</a>
+          <a href="{{ pathto('conformance/115-diagnostic-reference') }}">DIAGNOSTICS</a>
+          <a href="{{ pathto('appendices/index') }}">APPENDICES</a>
+        </div>
+      </footer>
+    </main>
+
+    <aside class="nu-docs-toc" aria-label="On this page">
+      {%- if toc and display_toc %}
+      <div class="nu-docs-toc__inner">
+        <div class="nu-micro nu-docs-toc__title">ON THIS PAGE</div>
+        <div class="nu-docs-toc__tree">
+          {{ toc }}
+        </div>
+      </div>
+      {%- endif %}
+    </aside>
+  </div>
+
+  <script src="{{ pathto('_static/nukleus-docs.js', 1) }}"></script>
+</body>
+</html>

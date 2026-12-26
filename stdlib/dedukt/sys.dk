@@ -1,0 +1,38 @@
+DeduKt Standard Library — dedukt.sys (Operating Environment, Paths, Clocks, RNG, Process)
+
+{
+  package dedukt.sys;
+
+  // Pure Path Algebra
+  pathJoin : (a : String, b : String) -> String := { sysPathJoin{a, b}; };
+  pathDirname : (p : String) -> String := { sysPathDirname{p}; };
+  pathBasename : (p : String) -> String := { sysPathBasename{p}; };
+  pathExt : (p : String) -> String := { sysPathExt{p}; };
+  pathNormalize : (p : String) -> String := { sysPathNormalize{p}; };
+
+  // Deterministic Splittable SplitMix64 RNG
+  rngNext : (seed : Int) -> Int := { sysRngNext{seed}; };
+  rngNextState : (seed : Int) -> Int := { sysRngNextState{seed}; };
+  rngSplit : (seed : Int, streamId : Int) -> Int := { sysRngSplit{seed, streamId}; };
+  rngFloat64 : (seed : Int) -> Float64 := { sysRngFloat64{seed}; };
+
+  // Environment, Hardware Topology, PID & High-Resolution Clocks
+  args : () -> List<String> := { sysArgs{}; };
+  envGet : (key : String) -> String := { sysEnvGet{key}; };
+  envHas : (key : String) -> Bool := { sysEnvHas{key}; };
+  envSet : (key : String, val : String) -> Bool := { envSet{key, val}; };
+  cwd : () -> String := { sysCwd{}; };
+  pid : () -> Int := { pid{}; };
+  platformOs : () -> String := { sysPlatformOs{}; };
+  platformArch : () -> String := { sysPlatformArch{}; };
+  cpuCount : () -> Int := { sysCpuCount{}; };
+  monotonicNs : () -> Int := { sysTimeMonotonicNs{}; };
+  wallMs : () -> Int := { sysTimeWallMs{}; };
+  sleepMs : (ms : Int) -> Unit := { sleepMs{ms}; };
+
+  // Subprocess Execution & Piped Stdin/Stdout
+  execStatus : (cmd : String, argv : List<String>) -> Int := { sysExecStatus{cmd, argv}; };
+  execStdout : (cmd : String, argv : List<String>) -> String := { sysExecStdout{cmd, argv}; };
+  execPipe : (cmd : String, argv : List<String>, stdinData : String) -> String := { execPipe{cmd, argv, stdinData}; };
+  exitProcess : (code : Int) -> Unit := { sysExit{code}; };
+}

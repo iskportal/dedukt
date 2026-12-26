@@ -1,0 +1,11 @@
+DeduKt Extended Library — dedukt.url (Structured URL Parser)
+
+{
+  package dedukt.url;
+
+  urlScheme : (url : String) -> String := { urlScheme{url}; };
+  urlHost : (url : String) -> String := { urlHost{url}; };
+  urlPort : (url : String) -> Int := { urlPort{url}; };
+  urlPath : (url : String) -> String := { urlPath{url}; };
+  urlQuery : (url : String) -> String := { urlQuery{url}; };
+}

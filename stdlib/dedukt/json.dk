@@ -1,0 +1,11 @@
+DeduKt Data Library — dedukt.json (JSON Field Extraction & String Escaping)
+
+{
+  package dedukt.json;
+
+  jsonHasKey : (json : String, key : String) -> Bool := { jsonHasKey{json, key}; };
+  jsonGetStr : (json : String, key : String) -> String := { jsonGetStr{json, key}; };
+  jsonGetInt : (json : String, key : String) -> Int := { jsonGetInt{json, key}; };
+  jsonGetBool : (json : String, key : String) -> Bool := { jsonGetBool{json, key}; };
+  jsonEscape : (s : String) -> String := { jsonEscape{s}; };
+}

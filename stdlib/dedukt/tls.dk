@@ -1,0 +1,12 @@
+DeduKt Extended Library — dedukt.tls (Runtime-Loaded OpenSSL TLS/HTTPS Client)
+
+{
+  package dedukt.tls;
+
+  tlsAvailable : () -> Bool := { tlsAvailable{}; };
+  tlsConnect : (host : String, port : Int) -> Int := { tlsConnect{host, port}; };
+  tlsSend : (handle : Int, data : String) -> Int := { tlsSend{handle, data}; };
+  tlsRecv : (handle : Int, maxBytes : Int) -> String := { tlsRecv{handle, maxBytes}; };
+  tlsClose : (handle : Int) -> Unit := { tlsClose{handle}; };
+  httpsGet : (host : String, port : Int, path : String) -> String := { httpsGet{host, port, path}; };
+}

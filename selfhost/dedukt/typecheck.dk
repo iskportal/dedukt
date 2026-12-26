@@ -1,0 +1,1451 @@
+DeduKt Self-Hosted Compiler — Bidirectional Type Checker (`selfhost.typecheck`)
+
+{
+  package selfhost.typecheck;
+
+  TypeCheckResult := {
+    ok : Bool;
+    error : String;
+    fnCount : Int;
+    ctxCount : Int;
+    sumCount : Int;
+  };
+
+  TcExprRes := {
+    ty : String;
+    pos : Int;
+    error : String;
+  };
+
+  TcStmtRes := {
+    pos : Int;
+    env : String;
+    error : String;
+  };
+
+  TcTypeRes := {
+    tag : String;
+    pos : Int;
+  };
+
+  tcTokAt : (toks : List<String>, pos : Int) -> String := {
+    if (pos < listLen{toks}) {
+      return listGet{toks, pos};
+    };
+    return "EOF:";
+  };
+
+  tcTokKind : (tok : String) -> String := {
+    idx := strIndexOf{tok, ":"};
+    if (idx < 0) { return tok; };
+    return strSlice{tok, 0, idx};
+  };
+
+  tcTokVal : (tok : String) -> String := {
+    idx := strIndexOf{tok, ":"};
+    if (idx < 0) { return ""; };
+    return strSlice{tok, idx + 1, strLen{tok}};
+  };
+
+  tcLookup : (table : String, key : String) -> String := {
+    pat := strConcat{";", strConcat{key, "="}};
+    idx := strIndexOf{table, pat};
+    if (idx < 0) { return ""; };
+    start := idx + strLen{pat};
+    rest := strSlice{table, start, strLen{table}};
+    semi := strIndexOf{rest, ";"};
+    if (semi < 0) { return rest; };
+    return strSlice{rest, 0, semi};
+  };
+
+  tcInsert : (table : String, key : String, valStr : String) -> String := {
+    strConcat{";", strConcat{key, strConcat{"=", strConcat{valStr, table}}}};
+  };
+
+  // Parse any type expression: primitives, `List<T>`, Context/Sum names, or `(T1, T2) -> R`
+  tcParseType : (toks : List<String>, pos : Int, env : String) -> TcTypeRes := {
+    t := tcTokAt{toks, pos};
+    if (t == "OP:&" && tcTokAt{toks, pos + 1} == "KW:mut") {
+      inner := tcParseType{toks, pos + 2, env};
+      return TcTypeRes{strConcat{"MUTREF:", inner.tag}, inner.pos};
+    };
+    if (t == "OP:(") {
+      mut q : Int := pos + 1;
+      mut ptags := "";
+      mut count : Int := 0;
+      while (tcTokAt{toks, q} != "OP:)" && tcTokAt{toks, q} != "EOF:") {
+        // Supports both `(Int, Int) -> Int` and `(x : Int, y : Int) -> Int`
+        if (tcTokKind{tcTokAt{toks, q}} == "ID" && tcTokAt{toks, q + 1} == "OP::") {
+          q <- q + 2;
+        };
+        pt := tcParseType{toks, q, env};
+        if (count == 0) {
+          ptags <- pt.tag;
+        } else {
+          ptags <- strConcat{ptags, strConcat{",", pt.tag}};
+        };
+        count <- count + 1;
+        q <- pt.pos;
+        if (tcTokAt{toks, q} == "OP:,") { q <- q + 1; };
+      };
+      if (tcTokAt{toks, q} == "OP:)") { q <- q + 1; };
+      if (tcTokAt{toks, q} == "OP:->") { q <- q + 1; };
+      rt := tcParseType{toks, q, env};
+      return TcTypeRes{strConcat{"FN:", strConcat{ptags, strConcat{"->", rt.tag}}}, rt.pos};
+    };
+    name := tcTokVal{t};
+    if (name == "List" && tcTokAt{toks, pos + 1} == "OP:<") {
+      inner := tcTokVal{tcTokAt{toks, pos + 2}};
+      if (inner == "String") { return TcTypeRes{"LIST_STR", pos + 4}; };
+      if (inner == "Float64") { return TcTypeRes{"LIST_F64", pos + 4}; };
+      if (inner == "Float32") { return TcTypeRes{"LIST_F32", pos + 4}; };
+      if (inner == "UInt8") { return TcTypeRes{"LIST_U8", pos + 4}; };
+      return TcTypeRes{"LIST_I64", pos + 4};
+    };
+    if (name == "Float64") { return TcTypeRes{"F64", pos + 1}; };
+    if (name == "Float32") { return TcTypeRes{"F32", pos + 1}; };
+    if (name == "Int32") { return TcTypeRes{"I32", pos + 1}; };
+    if (name == "UInt32") { return TcTypeRes{"U32", pos + 1}; };
+    if (name == "UInt64") { return TcTypeRes{"U64", pos + 1}; };
+    if (name == "UInt8") { return TcTypeRes{"U8", pos + 1}; };
+    if (name == "Arena") { return TcTypeRes{"ARENA", pos + 1}; };
+    if (name == "Bool") { return TcTypeRes{"BOOL", pos + 1}; };
+    if (name == "String") { return TcTypeRes{"STR", pos + 1}; };
+    if (name == "Unit") { return TcTypeRes{"UNIT", pos + 1}; };
+    if (name == "Int" || name == "Int64" || name == "Nat") {
+      return TcTypeRes{"I64", pos + 1};
+    };
+    if (strLen{tcLookup{env, strConcat{"@sum:", name}}} > 0) {
+      return TcTypeRes{strConcat{"SUM:", name}, pos + 1};
+    };
+    return TcTypeRes{strConcat{"CTX:", name}, pos + 1};
+  };
+
+  // Subtyping / assignability: exact match or variant CTX:V upcasting into sealed SUM:S
+  tcIsAssignable : (env : String, actual : String, expected : String) -> Bool := {
+    if (actual == expected || expected == "" || expected == "ANY" || actual == "ANY") {
+      return true;
+    };
+    if (actual == "F64" && expected == "F32") { return true; };
+    if (actual == "I64" && (expected == "I32" || expected == "U32" || expected == "U64" || expected == "U8")) { return true; };
+    if (false) {
+      return true;
+    };
+    if (strStartsWith{actual, "CTX:"} && strStartsWith{expected, "SUM:"}) {
+      vname := strSlice{actual, 4, strLen{actual}};
+      sname := strSlice{expected, 4, strLen{expected}};
+      parents := tcLookup{env, strConcat{"@parents:", vname}};
+      if (strIndexOf{parents, strConcat{"|", strConcat{sname, "|"}}} >= 0) {
+        return true;
+      };
+    };
+    return false;
+  };
+
+  // Split a comma-separated list string into a List<String>
+  tcSplitCsv : (csv : String) -> List<String> := {
+    mut acc := listEmptyStr{};
+    if (strLen{csv} == 0) { return acc; };
+    mut start : Int := 0;
+    n := strLen{csv};
+    mut i : Int := 0;
+    while (i <= n) {
+      if (i == n || strCharAt{csv, i} == ",") {
+        acc <- listPush{acc, strSlice{csv, start, i}};
+        start <- i + 1;
+      };
+      i <- i + 1;
+    };
+    return acc;
+  };
+
+  // Detect if `toks[pos]` begins a lambda `(params) -> Ret := { ... }`
+  tcIsLambdaAt : (toks : List<String>, pos : Int) -> Bool := {
+    if (tcTokAt{toks, pos} != "OP:(") { return false; };
+    mut q : Int := pos + 1;
+    mut depth : Int := 1;
+    while (depth > 0 && tcTokAt{toks, q} != "EOF:") {
+      tk := tcTokAt{toks, q};
+      if (tk == "OP:(") { depth <- depth + 1; }
+      else if (tk == "OP:)") { depth <- depth - 1; };
+      q <- q + 1;
+    };
+    return tcTokAt{toks, q} == "OP:->";
+  };
+
+  // Extract param-csv from `FN:T1,T2->R`
+  tcFnParamsCsv : (fnTag : String) -> String := {
+    arrow := strIndexOf{fnTag, "->"};
+    if (arrow < 3) { return ""; };
+    return strSlice{fnTag, 3, arrow};
+  };
+
+  // Extract return tag from `FN:T1,T2->R`
+  tcFnRetTag : (fnTag : String) -> String := {
+    arrow := strIndexOf{fnTag, "->"};
+    if (arrow < 0) { return "I64"; };
+    return strSlice{fnTag, arrow + 2, strLen{fnTag}};
+  };
+
+  // Builtin return type lookup
+  tcBuiltinRet : (name : String, firstArgTy : String) -> String := {
+    if (name == "println" || name == "eprintln" || name == "print" ||
+        name == "writeFile" || name == "removeFile" || name == "mkdirAll" || name == "writeStdout" || name == "exitProcess") { return "UNIT"; };
+    if (name == "args" || name == "listEmptyStr" || name == "strSplit" || name == "readDir") { return "LIST_STR"; };
+    if (name == "listEmptyInt" || name == "listZerosInt") { return "LIST_I64"; };
+    if (name == "listEmptyF64" || name == "listEmptyFloat" || name == "listZerosF64" || name == "listZerosFloat" ||
+        name == "simdVecAddF64" || name == "simdVecMulF64" || name == "simdVecSaxpyF64" ||
+        name == "gpuBufDownloadF64") { return "LIST_F64"; };
+    if (name == "listSetInt" || name == "listSetF64" || name == "listSetStr" ||
+        name == "listFreeInt" || name == "listFreeF64" || name == "listFreeStr") { return "UNIT"; };
+    if (name == "intToFloat" || name == "strToFloat" || name == "intBitsToFloat" ||
+        name == "mathSqrt" || name == "mathFma" || name == "mathAbs" ||
+        name == "mathSin" || name == "mathCos" || name == "mathTan" ||
+        name == "mathExp" || name == "mathLog" || name == "mathPow" ||
+        name == "mathFloor" || name == "mathCeil" || name == "mathAtan2" ||
+        name == "hpcSumRangeF64" || name == "simdVecDotF64" || name == "simdVecSumF64" ||
+        name == "hpcParReduceF64") { return "F64"; };
+    if (name == "floatToInt" || name == "floatBitsToInt" || name == "f32ToInt" ||
+        name == "u8ToInt" || name == "i32ToInt" || name == "u32ToInt" || name == "u64ToInt" ||
+        name == "arenaUsed" || name == "mutexNew" || name == "mutexLock" ||
+        name == "mutexAdd" || name == "taskSpawn" || name == "taskAwait") { return "I64"; };
+    if (name == "f64ToF32" || name == "intToF32") { return "F32"; };
+    if (name == "f32ToF64") { return "F64"; };
+    if (name == "intToU8") { return "U8"; };
+    if (name == "intToI32") { return "I32"; };
+    if (name == "intToU32") { return "U32"; };
+    if (name == "intToU64") { return "U64"; };
+    if (name == "listEmptyF32" || name == "listZerosF32" || name == "arenaAllocF32") { return "LIST_F32"; };
+    if (name == "listEmptyU8" || name == "listZerosU8") { return "LIST_U8"; };
+    if (name == "arenaAllocF64") { return "LIST_F64"; };
+    if (name == "arenaAllocI64") { return "LIST_I64"; };
+    if (name == "arenaNew") { return "ARENA"; };
+    if (name == "listSetF32" || name == "listFreeF32" || name == "listSetU8" || name == "listFreeU8" ||
+        name == "arenaReset" || name == "arenaFree" ||
+        name == "mutexUnlockSet" || name == "mutexFree") { return "UNIT"; };
+    if (name == "simdWidthF64" || name == "hpcAtomicNew" || name == "hpcAtomicLoad" ||
+        name == "hpcAtomicAdd" || name == "hpcChanNew" || name == "hpcChanRecv" ||
+        name == "hpcChanLen" || name == "gpuDeviceCount" || name == "gpuBufAllocF64" ||
+        name == "gpuBufLenF64") { return "I64"; };
+    if (name == "hpcAtomicCas" || name == "hpcChanSend") { return "BOOL"; };
+    if (name == "gpuBackendName") { return "STR"; };
+    if (name == "hpcAtomicStore" || name == "hpcChanClose" || name == "hpcParFor" ||
+        name == "gpuBufUploadF64" || name == "gpuBufFreeF64" ||
+        name == "gpuDispatch1dF64" || name == "gpuDispatch2in1dF64") { return "UNIT"; };
+    if (name == "fileExists" || name == "envHas" || name == "strStartsWith" || name == "strEndsWith") { return "BOOL"; };
+    if (name == "strLen" || name == "strIndexOf" || name == "strToInt" || name == "listLen" || name == "execStatus") { return "I64"; };
+    if (name == "readFile" || name == "sha256" || name == "pathJoin" || name == "pathDirname" ||
+        name == "pathBasename" || name == "pathExt" || name == "strConcat" || name == "strSlice" ||
+        name == "strCharAt" || name == "strTrim" || name == "strReplace" || name == "strJoin" ||
+        name == "intToStr" || name == "floatToStr" || name == "cwd" || name == "envGet" ||
+        name == "execStdout" || name == "readStdinLine" || name == "readStdinExact") {
+      return "STR";
+    };
+    if (name == "fileClose" || name == "fileFlush" || name == "sleepMs" ||
+        name == "tcpClose" || name == "udpClose" || name == "dlClose" ||
+        name == "ptrFree" || name == "ptrWriteU8" || name == "ptrWriteI32" ||
+        name == "ptrWriteI64" || name == "ptrWriteF64" || name == "ptrCopy" ||
+        name == "fdClose" || name == "guiDestroyWindow" || name == "guiClear" ||
+        name == "guiSetPixel" || name == "guiFillRect" || name == "guiDrawLine" ||
+        name == "guiDrawCircle" || name == "guiPresent" ||
+        name == "rwlockWrite" || name == "rwlockFree" ||
+        name == "condSignal" || name == "condBroadcast" || name == "condFree" ||
+        name == "barrierFree" || name == "testReset") { return "UNIT"; };
+    if (name == "fileEof" || name == "isDir" || name == "isFile" ||
+        name == "renameFile" || name == "removeDir" || name == "envSet" ||
+        name == "guiIsOpen" || name == "guiSavePpm" ||
+        name == "assertTrue" || name == "assertEqInt" || name == "assertEqStr" ||
+        name == "assertEqBool" || name == "assertApprox") { return "BOOL"; };
+    if (name == "fileOpen" || name == "fileWriteStr" || name == "fileSize" ||
+        name == "pid" || name == "cpuCount" || name == "monotonicNs" || name == "wallMs" || name == "tcpListen" || name == "tcpLocalPort" ||
+        name == "tcpAccept" || name == "tcpConnect" || name == "tcpSend" ||
+        name == "udpBind" || name == "udpSendTo" ||
+        name == "dlOpen" || name == "dlSym" || name == "ffiCallI64_1" || name == "ffiCallI64_2" ||
+        name == "ptrAlloc" || name == "ptrReadU8" || name == "ptrReadI32" || name == "ptrReadI64" ||
+        name == "fdOpen" || name == "fdWrite" || name == "fdSeek" || name == "fdIoctl" ||
+        name == "guiCreateWindow" || name == "guiPollEvent" || name == "guiLastKey" ||
+        name == "guiMouseX" || name == "guiMouseY" || name == "guiGetPixel" ||
+        name == "rwlockNew" || name == "rwlockRead" ||
+        name == "condNew" || name == "condWaitFlag" ||
+        name == "barrierNew" || name == "barrierWait" ||
+        name == "testPassed" || name == "testFailed" || name == "testSummary") { return "I64"; };
+    if (name == "ffiCallF64_1" || name == "ptrReadF64") { return "F64"; };
+    if (name == "fileReadLine" || name == "fileReadChunk" || name == "tempDir" || name == "platformOs" || name == "platformArch" ||
+        name == "execPipe" || name == "tcpRecv" || name == "udpRecv" ||
+        name == "dnsResolve" || name == "httpGet" || name == "dlError" ||
+        name == "fdRead" || name == "guiBackend") { return "STR"; };
+    if (name == "sbAppend" || name == "sbAppendInt" || name == "sbClear" || name == "sbFree" ||
+        name == "mapStrSet" || name == "mapStrFree" || name == "mapIntSet" || name == "mapIntFree" ||
+        name == "setStrAdd" || name == "setStrFree" ||
+        name == "dequePushBack" || name == "dequePushFront" || name == "dequeFree" ||
+        name == "ptrSet" || name == "semWait" || name == "semPost" || name == "semFree" ||
+        name == "cancelTrigger" || name == "cancelFree") { return "UNIT"; };
+    if (name == "strContains" || name == "mapStrHas" || name == "mapStrRemove" ||
+        name == "mapIntHas" || name == "mapIntRemove" ||
+        name == "setStrHas" || name == "setStrRemove" ||
+        name == "parseIntOk" || name == "parseFloatOk" || name == "parseBool" ||
+        name == "regexMatch" || name == "copyFile" || name == "chmodFile" ||
+        name == "symlinkCreate" || name == "procKill" || name == "munmapMem" ||
+        name == "semTryWait" || name == "cancelIsCancelled" || name == "tcpSetTimeoutMs" ||
+        name == "jsonHasKey" || name == "jsonGetBool") { return "BOOL"; };
+    if (name == "strLastIndexOf" || name == "strUtf8Len" || name == "strByteAt" ||
+        name == "sbNew" || name == "sbLen" ||
+        name == "mapStrNew" || name == "mapStrLen" ||
+        name == "mapIntNew" || name == "mapIntGet" || name == "mapIntLen" ||
+        name == "setStrNew" || name == "setStrLen" ||
+        name == "dequeNew" || name == "dequePopBack" || name == "dequePopFront" || name == "dequeLen" ||
+        name == "osLastErrno" || name == "fileMtimeMs" || name == "uid" || name == "gid" ||
+        name == "memTotalBytes" || name == "procSpawn" || name == "procWait" || name == "procPoll" ||
+        name == "ptrRealloc" || name == "ptrCompare" || name == "ptrAllocAligned" || name == "mmapAnon" ||
+        name == "semNew" || name == "cancelNew" || name == "sockPollRead" ||
+        name == "unixListen" || name == "unixAccept" || name == "unixConnect" ||
+        name == "jsonGetInt" || name == "secureRandomInt") { return "I64"; };
+    if (name == "strUpper" || name == "strLower" || name == "strRepeat" ||
+        name == "strPadLeft" || name == "strPadRight" || name == "sbToStr" ||
+        name == "mapStrGet" || name == "intToHex" || name == "intToBin" || name == "floatFmt" ||
+        name == "osStrError" || name == "regexFind" || name == "regexReplace" ||
+        name == "readLink" || name == "canonicalPath" || name == "tempFile" ||
+        name == "hostname" || name == "httpRequest" ||
+        name == "base64Encode" || name == "base64Decode" ||
+        name == "hexEncode" || name == "hexDecode" ||
+        name == "urlEncode" || name == "urlDecode" ||
+        name == "jsonGetStr" || name == "jsonEscape" ||
+        name == "csvFormatLine" || name == "secureRandomBytes") { return "STR"; };
+    if (name == "mapStrKeys" || name == "mapIntKeys" || name == "envKeys" || name == "csvParseLine") { return "LIST_STR"; };
+    if (name == "tlsClose" || name == "guiDrawText" || name == "audioSetSample" ||
+        name == "audioGenSine" || name == "audioFree") { return "UNIT"; };
+    if (name == "tlsAvailable" || name == "zlibAvailable" || name == "tarCreate" ||
+        name == "tarExtract" || name == "tomlHasKey" || name == "tomlGetBool" ||
+        name == "guiResize" || name == "guiSaveBmp" || name == "guiLoadPpm" ||
+        name == "audioSaveWav") { return "BOOL"; };
+    if (name == "tlsConnect" || name == "tlsSend" || name == "crc32" ||
+        name == "tomlGetInt" || name == "urlPort" || name == "guiWidth" ||
+        name == "guiHeight" || name == "audioNew" || name == "audioGetSample") { return "I64"; };
+    if (name == "tlsRecv" || name == "httpsGet" || name == "rleCompress" ||
+        name == "rleDecompress" || name == "zlibCompress" || name == "zlibDecompress" ||
+        name == "tomlGetStr" || name == "xmlGetText" || name == "xmlGetAttr" ||
+        name == "xmlEscape" || name == "urlScheme" || name == "urlHost" ||
+        name == "urlPath" || name == "urlQuery") { return "STR"; };
+    if (name == "tarList") { return "LIST_STR"; };
+    if (name == "listGet") {
+      if (firstArgTy == "LIST_I64") { return "I64"; };
+      if (firstArgTy == "LIST_F64") { return "F64"; };
+      if (firstArgTy == "LIST_F32") { return "F32"; };
+      if (firstArgTy == "LIST_U8") { return "U8"; };
+      return "STR";
+    };
+    if (name == "listPush" || name == "listConcat") {
+      if (strLen{firstArgTy} > 0) { return firstArgTy; };
+      return "LIST_STR";
+    };
+    return "";
+  };
+
+  tcIsTopFnDef : (toks : List<String>, pos : Int, env : String) -> Bool := {
+    if (tcTokKind{tcTokAt{toks, pos}} != "ID") { return false; };
+    if (tcTokAt{toks, pos + 1} != "OP::" || tcTokAt{toks, pos + 2} != "OP:(") { return false; };
+    mut q : Int := pos + 3;
+    mut d : Int := 1;
+    while (d > 0 && tcTokAt{toks, q} != "EOF:") {
+      tk := tcTokAt{toks, q};
+      if (tk == "OP:(") { d <- d + 1; }
+      else if (tk == "OP:)") { d <- d - 1; };
+      q <- q + 1;
+    };
+    if (tcTokAt{toks, q} != "OP:->") { return true; };
+    rt := tcParseType{toks, q + 1, env};
+    mut rpos : Int := rt.pos;
+    if (tcTokAt{toks, rpos} == "OP::=") {
+      return tcTokAt{toks, rpos + 1} == "OP:{";
+    };
+    return true;
+  };
+
+  // ==========================================================================
+  // Bidirectional Expression Synthesizer / Checker
+  // ==========================================================================
+
+  tcSynthPrimaryAtom : (toks : List<String>, pos : Int, env : String, expected : String) -> TcExprRes := {
+    t := tcTokAt{toks, pos};
+    k := tcTokKind{t};
+    v := tcTokVal{t};
+
+    if (k == "INT") { return TcExprRes{"I64", pos + 1, ""}; };
+    if (k == "FLT") { return TcExprRes{"F64", pos + 1, ""}; };
+    if (k == "STR") { return TcExprRes{"STR", pos + 1, ""}; };
+    if (k == "KW" && (v == "true" || v == "false")) { return TcExprRes{"BOOL", pos + 1, ""}; };
+
+    // Lambda expression: `(x : T, ...) -> R := { ... }` with bidirectional param inference!
+    if (tcIsLambdaAt{toks, pos}) {
+      mut q : Int := pos + 1;
+      mut lamEnv := env;
+      mut ptags := "";
+      mut idx : Int := 0;
+      mut expParams := listEmptyStr{};
+      if (strStartsWith{expected, "FN:"}) {
+        expParams <- tcSplitCsv{tcFnParamsCsv{expected}};
+      };
+      while (tcTokAt{toks, q} != "OP:)" && tcTokAt{toks, q} != "EOF:") {
+        pname := tcTokVal{tcTokAt{toks, q}};
+        q <- q + 1;
+        mut ptag := "I64";
+        if (tcTokAt{toks, q} == "OP::") {
+          pt := tcParseType{toks, q + 1, env};
+          ptag <- pt.tag;
+          q <- pt.pos;
+        } else if (idx < listLen{expParams}) {
+          // Bidirectional top-down parameter type inference!
+          ptag <- listGet{expParams, idx};
+        } else {
+          return TcExprRes{"ANY", q, strConcat{"E_SELFHOST_INFER: cannot infer unannotated lambda param ", pname}};
+        };
+        lamEnv <- tcInsert{lamEnv, pname, ptag};
+        if (idx == 0) { ptags <- ptag; }
+        else { ptags <- strConcat{ptags, strConcat{",", ptag}}; };
+        idx <- idx + 1;
+        if (tcTokAt{toks, q} == "OP:,") { q <- q + 1; };
+      };
+      if (tcTokAt{toks, q} == "OP:)") { q <- q + 1; };
+      if (tcTokAt{toks, q} == "OP:->") { q <- q + 1; };
+      rt := tcParseType{toks, q, env};
+      q <- rt.pos;
+      if (tcTokAt{toks, q} == "OP::=") { q <- q + 1; };
+      bodyRes := tcCheckBlock{toks, q, lamEnv, true, rt.tag};
+      if (strLen{bodyRes.error} > 0) {
+        return TcExprRes{"ANY", bodyRes.pos, bodyRes.error};
+      };
+      return TcExprRes{strConcat{"FN:", strConcat{ptags, strConcat{"->", rt.tag}}}, bodyRes.pos, ""};
+    };
+
+    // Pattern matching expression: `when (scrut) { pat -> expr; ... }`
+    if (t == "OP:&" && tcTokAt{toks, pos + 1} == "KW:mut" && tcTokKind{tcTokAt{toks, pos + 2}} == "ID") {
+      vname := tcTokVal{tcTokAt{toks, pos + 2}};
+      vty := tcLookup{env, vname};
+      if (strLen{vty} == 0) {
+        return TcExprRes{"ANY", pos + 3, strConcat{"E_SELFHOST_UNDEF: undefined identifier ", vname}};
+      };
+      if (strStartsWith{vty, "MUTREF:"}) {
+        return TcExprRes{vty, pos + 3, ""};
+      };
+      if (tcLookup{env, strConcat{"@mut:", vname}} != "YES") {
+        return TcExprRes{"ANY", pos + 3, strConcat{"E_SELFHOST_IMMUT: cannot take &mut of immutable binding ", vname}};
+      };
+      return TcExprRes{strConcat{"MUTREF:", vty}, pos + 3, ""};
+    };
+
+    if (t == "KW:if") {
+      mut q : Int := pos + 1;
+      if (tcTokAt{toks, q} == "OP:(") { q <- q + 1; };
+      cond := tcSynthOr{toks, q, env, "BOOL"};
+      if (strLen{cond.error} > 0) { return cond; };
+      if (cond.ty != "BOOL") {
+        return TcExprRes{"ANY", cond.pos, strConcat{"E_SELFHOST_COND: if-expr condition must be Bool, got ", cond.ty}};
+      };
+      q <- cond.pos;
+      if (tcTokAt{toks, q} == "OP:)") { q <- q + 1; };
+      if (tcTokAt{toks, q} == "OP:{") { q <- q + 1; };
+      thenE := tcSynthOr{toks, q, env, expected};
+      if (strLen{thenE.error} > 0) { return thenE; };
+      q <- thenE.pos;
+      if (tcTokAt{toks, q} == "OP:;") { q <- q + 1; };
+      if (tcTokAt{toks, q} == "OP:}") { q <- q + 1; };
+      if (tcTokAt{toks, q} == "KW:else") {
+        q <- q + 1;
+        if (tcTokAt{toks, q} == "KW:if") {
+          elseE := tcSynthPrimaryAtom{toks, q, env, thenE.ty};
+          if (strLen{elseE.error} > 0) { return elseE; };
+          return TcExprRes{thenE.ty, elseE.pos, ""};
+        };
+        if (tcTokAt{toks, q} == "OP:{") { q <- q + 1; };
+        elseE := tcSynthOr{toks, q, env, thenE.ty};
+        if (strLen{elseE.error} > 0) { return elseE; };
+        q <- elseE.pos;
+        if (tcTokAt{toks, q} == "OP:;") { q <- q + 1; };
+        if (tcTokAt{toks, q} == "OP:}") { q <- q + 1; };
+      };
+      return TcExprRes{thenE.ty, q, ""};
+    };
+
+    if (t == "KW:when") {
+      mut q : Int := pos + 1;
+      if (tcTokAt{toks, q} == "OP:(") { q <- q + 1; };
+      scrut := tcSynthOr{toks, q, env, ""};
+      if (strLen{scrut.error} > 0) { return scrut; };
+      q <- scrut.pos;
+      if (tcTokAt{toks, q} == "OP:)") { q <- q + 1; };
+      if (tcTokAt{toks, q} == "OP:{") { q <- q + 1; };
+
+      mut covered : String := ";";
+      mut hasWildcard : Bool := false;
+      mut armTy : String := expected;
+
+      while (tcTokAt{toks, q} != "OP:}" && tcTokAt{toks, q} != "EOF:") {
+        ptok := tcTokAt{toks, q};
+        mut armEnv := env;
+        if (ptok == "ID:_" || ptok == "KW:else") {
+          hasWildcard <- true;
+          q <- q + 1;
+        } else if (ptok == "KW:true" || ptok == "KW:false") {
+          covered <- strConcat{covered, strConcat{tcTokVal{ptok}, ";"}};
+          q <- q + 1;
+        } else if (tcTokKind{ptok} == "INT" || tcTokKind{ptok} == "STR") {
+          q <- q + 1;
+        } else if (tcTokKind{ptok} == "ID") {
+          vname := tcTokVal{ptok};
+          covered <- strConcat{covered, strConcat{vname, ";"}};
+          q <- q + 1;
+          if (tcTokAt{toks, q} == "OP:{") {
+            q <- q + 1;
+            ftypes := tcSplitCsv{tcLookup{env, strConcat{"@ctx_ftypes:", vname}}};
+            mut fi : Int := 0;
+            while (tcTokAt{toks, q} != "OP:}" && tcTokAt{toks, q} != "EOF:") {
+              bname := tcTokVal{tcTokAt{toks, q}};
+              if (bname != "_" && fi < listLen{ftypes}) {
+                armEnv <- tcInsert{armEnv, bname, listGet{ftypes, fi}};
+              };
+              fi <- fi + 1;
+              q <- q + 1;
+              if (tcTokAt{toks, q} == "OP:,") { q <- q + 1; };
+            };
+            if (tcTokAt{toks, q} == "OP:}") { q <- q + 1; };
+          };
+        } else {
+          q <- q + 1;
+        };
+
+        if (tcTokAt{toks, q} == "OP:->") { q <- q + 1; };
+        armRes := tcSynthOr{toks, q, armEnv, armTy};
+        if (strLen{armRes.error} > 0) { return armRes; };
+        if (strLen{armTy} == 0) {
+          armTy <- armRes.ty;
+        } else if (!tcIsAssignable{env, armRes.ty, armTy}) {
+          return TcExprRes{"ANY", armRes.pos, strConcat{"E_SELFHOST_TYPE: incompatible when arm type ", strConcat{armRes.ty, strConcat{" vs ", armTy}}}};
+        };
+        q <- armRes.pos;
+        if (tcTokAt{toks, q} == "OP:;") { q <- q + 1; };
+      };
+      if (tcTokAt{toks, q} == "OP:}") { q <- q + 1; };
+
+      // Exhaustiveness check for sealed sum types & Bool!
+      if (!hasWildcard) {
+        if (strStartsWith{scrut.ty, "SUM:"}) {
+          sname := strSlice{scrut.ty, 4, strLen{scrut.ty}};
+          variants := tcSplitCsv{tcLookup{env, strConcat{"@sum:", sname}}};
+          mut vi : Int := 0;
+          while (vi < listLen{variants}) {
+            vname := listGet{variants, vi};
+            if (strIndexOf{covered, strConcat{";", strConcat{vname, ";"}}} < 0) {
+              return TcExprRes{"ANY", q, strConcat{"E_SELFHOST_EXHAUSTIVE: non-exhaustive when over ", strConcat{sname, strConcat{", missing ", vname}}}};
+            };
+            vi <- vi + 1;
+          };
+        } else if (scrut.ty == "BOOL") {
+          if (strIndexOf{covered, ";true;"} < 0 || strIndexOf{covered, ";false;"} < 0) {
+            return TcExprRes{"ANY", q, "E_SELFHOST_EXHAUSTIVE: non-exhaustive when over Bool"};
+          };
+        };
+      };
+
+      if (strLen{armTy} == 0) { armTy <- "UNIT"; };
+      return TcExprRes{armTy, q, ""};
+    };
+
+    if (k == "OP" && v == "(") {
+      inner := tcSynthOr{toks, pos + 1, env, expected};
+      if (strLen{inner.error} > 0) { return inner; };
+      mut p : Int := inner.pos;
+      if (tcTokAt{toks, p} == "OP:)") { p <- p + 1; };
+      return TcExprRes{inner.ty, p, ""};
+    };
+
+    if (k == "ID") {
+      if (tcTokAt{toks, pos + 1} == "OP:{") {
+        // Call expression: user function, context constructor, closure variable, or builtin
+        mut p : Int := pos + 2;
+        mut expectedParamStr := "";
+        mut retTag := "";
+        mut checkArity : Bool := false;
+
+        fnParams := tcLookup{env, strConcat{"@fn_params:", v}};
+        ctxParams := tcLookup{env, strConcat{"@ctx_ftypes:", v}};
+        varTag := tcLookup{env, v};
+
+        if (strLen{tcLookup{env, strConcat{"@fn_ret:", v}}} > 0) {
+          expectedParamStr <- fnParams;
+          retTag <- tcLookup{env, strConcat{"@fn_ret:", v}};
+          checkArity <- true;
+        } else if (strLen{tcLookup{env, strConcat{"@ctx_def:", v}}} > 0) {
+          expectedParamStr <- ctxParams;
+          retTag <- strConcat{"CTX:", v};
+          checkArity <- true;
+        } else if (strStartsWith{varTag, "FN:"}) {
+          expectedParamStr <- tcFnParamsCsv{varTag};
+          retTag <- tcFnRetTag{varTag};
+          checkArity <- true;
+        };
+
+        expList := tcSplitCsv{expectedParamStr};
+        mut argCount : Int := 0;
+        mut firstArgTy := "";
+        while (tcTokAt{toks, p} != "OP:}" && tcTokAt{toks, p} != "EOF:") {
+          mut expArg := "";
+          if (checkArity && argCount < listLen{expList}) {
+            expArg <- listGet{expList, argCount};
+          };
+          a := tcSynthOr{toks, p, env, expArg};
+          if (strLen{a.error} > 0) { return a; };
+          if (argCount == 0) { firstArgTy <- a.ty; };
+          if (checkArity && argCount < listLen{expList}) {
+            if (!tcIsAssignable{env, a.ty, expArg}) {
+              return TcExprRes{"ANY", a.pos, strConcat{"E_SELFHOST_TYPE: argument type mismatch in call to ", strConcat{v, strConcat{": expected ", strConcat{expArg, strConcat{", got ", a.ty}}}}}};
+            };
+          };
+          argCount <- argCount + 1;
+          p <- a.pos;
+          if (tcTokAt{toks, p} == "OP:,") { p <- p + 1; };
+        };
+        if (tcTokAt{toks, p} == "OP:}") { p <- p + 1; };
+
+        if (checkArity && argCount != listLen{expList}) {
+          return TcExprRes{"ANY", p, strConcat{"E_SELFHOST_ARITY: call to ", strConcat{v, strConcat{" expects ", strConcat{intToStr{listLen{expList}}, strConcat{" arg(s), got ", intToStr{argCount}}}}}}};
+        };
+
+        if (strLen{retTag} == 0) {
+          retTag <- tcBuiltinRet{v, firstArgTy};
+          if (strLen{retTag} == 0) { retTag <- "I64"; };
+        };
+        return TcExprRes{retTag, p, ""};
+      };
+
+      // Plain identifier: variable, unit variant, or function reference
+      varTag := tcLookup{env, v};
+      if (strLen{varTag} > 0) {
+        if (strStartsWith{varTag, "MUTREF:"} && !strStartsWith{expected, "MUTREF:"}) {
+          return TcExprRes{strSlice{varTag, 7, strLen{varTag}}, pos + 1, ""};
+        };
+        return TcExprRes{varTag, pos + 1, ""};
+      };
+      if (strLen{tcLookup{env, strConcat{"@ctx_def:", v}}} > 0) {
+        return TcExprRes{strConcat{"CTX:", v}, pos + 1, ""};
+      };
+      if (strLen{tcLookup{env, strConcat{"@fn_ret:", v}}} > 0) {
+        fp := tcLookup{env, strConcat{"@fn_params:", v}};
+        fr := tcLookup{env, strConcat{"@fn_ret:", v}};
+        return TcExprRes{strConcat{"FN:", strConcat{fp, strConcat{"->", fr}}}, pos + 1, ""};
+      };
+      return TcExprRes{"I64", pos + 1, ""};
+    };
+
+    return TcExprRes{"I64", pos + 1, ""};
+  };
+
+  tcSynthPrimary : (toks : List<String>, pos : Int, env : String, expected : String) -> TcExprRes := {
+    mut res := tcSynthPrimaryAtom{toks, pos, env, expected};
+    if (strLen{res.error} > 0) { return res; };
+    while (tcTokAt{toks, res.pos} == "OP:." || tcTokAt{toks, res.pos} == "OP:[") {
+      if (tcTokAt{toks, res.pos} == "OP:.") {
+        fname := tcTokVal{tcTokAt{toks, res.pos + 1}};
+        mut baseTy := res.ty;
+        if (strStartsWith{baseTy, "MUTREF:"}) { baseTy <- strSlice{baseTy, 7, strLen{baseTy}}; };
+        if (strStartsWith{baseTy, "CTX:"}) {
+          cname := strSlice{baseTy, 4, strLen{baseTy}};
+          ftag := tcLookup{env, strConcat{cname, strConcat{".", fname}}};
+          if (strLen{ftag} == 0) {
+            return TcExprRes{"ANY", res.pos + 2, strConcat{"E_SELFHOST_FIELD: unknown field ", strConcat{fname, strConcat{" on ", cname}}}};
+          };
+          res <- TcExprRes{ftag, res.pos + 2, ""};
+        } else {
+          return TcExprRes{"ANY", res.pos + 2, strConcat{"E_SELFHOST_FIELD: cannot access field ", strConcat{fname, strConcat{" on ", res.ty}}}};
+        };
+      } else {
+        idxE := tcSynthOr{toks, res.pos + 1, env, "I64"};
+        if (strLen{idxE.error} > 0) { return idxE; };
+        mut nextP : Int := idxE.pos;
+        if (tcTokAt{toks, nextP} == "OP:]") { nextP <- nextP + 1; };
+        mut elemTy := "I64";
+        if (res.ty == "LIST_I64") { elemTy <- "I64"; }
+        else if (res.ty == "LIST_F64") { elemTy <- "F64"; }
+        else if (res.ty == "LIST_F32") { elemTy <- "F32"; }
+        else if (res.ty == "LIST_U8") { elemTy <- "U8"; }
+        else if (res.ty == "LIST_STR") { elemTy <- "STR"; }
+        else {
+          return TcExprRes{"ANY", nextP, strConcat{"E_SELFHOST_INDEX: cannot index type ", res.ty}};
+        };
+        res <- TcExprRes{elemTy, nextP, ""};
+      };
+    };
+    return res;
+  };
+
+  tcSynthUnary : (toks : List<String>, pos : Int, env : String, expected : String) -> TcExprRes := {
+    t := tcTokAt{toks, pos};
+    if (t == "OP:-" || t == "OP:~") {
+      r := tcSynthUnary{toks, pos + 1, env, expected};
+      return r;
+    };
+    if (t == "OP:!") {
+      r := tcSynthUnary{toks, pos + 1, env, "BOOL"};
+      if (strLen{r.error} > 0) { return r; };
+      if (r.ty != "BOOL") {
+        return TcExprRes{"ANY", r.pos, strConcat{"E_SELFHOST_TYPE: '!' expects Bool, got ", r.ty}};
+      };
+      return TcExprRes{"BOOL", r.pos, ""};
+    };
+    return tcSynthPrimary{toks, pos, env, expected};
+  };
+
+  tcSynthMul : (toks : List<String>, pos : Int, env : String, expected : String) -> TcExprRes := {
+    mut left := tcSynthUnary{toks, pos, env, expected};
+    if (strLen{left.error} > 0) { return left; };
+    while (tcTokAt{toks, left.pos} == "OP:*" || tcTokAt{toks, left.pos} == "OP:/" || tcTokAt{toks, left.pos} == "OP:%") {
+      op := tcTokVal{tcTokAt{toks, left.pos}};
+      right := tcSynthUnary{toks, left.pos + 1, env, ""};
+      if (strLen{right.error} > 0) { return right; };
+      ovKey := strConcat{"@op:", strConcat{op, strConcat{":", strConcat{left.ty, strConcat{":", right.ty}}}}};
+      ovFn := tcLookup{env, ovKey};
+      if (strLen{ovFn} > 0) {
+        left <- TcExprRes{tcLookup{env, strConcat{"@fn_ret:", ovFn}}, right.pos, ""};
+      } else {
+        left <- TcExprRes{left.ty, right.pos, ""};
+      };
+    };
+    return left;
+  };
+
+  tcSynthAdd : (toks : List<String>, pos : Int, env : String, expected : String) -> TcExprRes := {
+    mut left := tcSynthMul{toks, pos, env, expected};
+    if (strLen{left.error} > 0) { return left; };
+    while (tcTokAt{toks, left.pos} == "OP:+" || tcTokAt{toks, left.pos} == "OP:-") {
+      op := tcTokVal{tcTokAt{toks, left.pos}};
+      right := tcSynthMul{toks, left.pos + 1, env, ""};
+      if (strLen{right.error} > 0) { return right; };
+      ovKey := strConcat{"@op:", strConcat{op, strConcat{":", strConcat{left.ty, strConcat{":", right.ty}}}}};
+      ovFn := tcLookup{env, ovKey};
+      if (strLen{ovFn} > 0) {
+        left <- TcExprRes{tcLookup{env, strConcat{"@fn_ret:", ovFn}}, right.pos, ""};
+      } else {
+        left <- TcExprRes{left.ty, right.pos, ""};
+      };
+    };
+    return left;
+  };
+
+  tcSynthShift : (toks : List<String>, pos : Int, env : String, expected : String) -> TcExprRes := {
+    mut left := tcSynthAdd{toks, pos, env, expected};
+    if (strLen{left.error} > 0) { return left; };
+    while (tcTokAt{toks, left.pos} == "OP:<<" || tcTokAt{toks, left.pos} == "OP:>>") {
+      right := tcSynthAdd{toks, left.pos + 1, env, "I64"};
+      if (strLen{right.error} > 0) { return right; };
+      left <- TcExprRes{"I64", right.pos, ""};
+    };
+    return left;
+  };
+
+  tcSynthRel : (toks : List<String>, pos : Int, env : String, expected : String) -> TcExprRes := {
+    mut left := tcSynthShift{toks, pos, env, expected};
+    if (strLen{left.error} > 0) { return left; };
+    while (tcTokAt{toks, left.pos} == "OP:<" || tcTokAt{toks, left.pos} == "OP:<=" ||
+           tcTokAt{toks, left.pos} == "OP:>" || tcTokAt{toks, left.pos} == "OP:>=") {
+      right := tcSynthShift{toks, left.pos + 1, env, left.ty};
+      if (strLen{right.error} > 0) { return right; };
+      left <- TcExprRes{"BOOL", right.pos, ""};
+    };
+    return left;
+  };
+
+  tcSynthEq : (toks : List<String>, pos : Int, env : String, expected : String) -> TcExprRes := {
+    mut left := tcSynthRel{toks, pos, env, expected};
+    if (strLen{left.error} > 0) { return left; };
+    while (tcTokAt{toks, left.pos} == "OP:==" || tcTokAt{toks, left.pos} == "OP:!=") {
+      right := tcSynthRel{toks, left.pos + 1, env, left.ty};
+      if (strLen{right.error} > 0) { return right; };
+      left <- TcExprRes{"BOOL", right.pos, ""};
+    };
+    return left;
+  };
+
+  tcSynthBit : (toks : List<String>, pos : Int, env : String, expected : String) -> TcExprRes := {
+    mut left := tcSynthEq{toks, pos, env, expected};
+    if (strLen{left.error} > 0) { return left; };
+    while (tcTokAt{toks, left.pos} == "OP:&" || tcTokAt{toks, left.pos} == "OP:^" || tcTokAt{toks, left.pos} == "OP:|") {
+      right := tcSynthEq{toks, left.pos + 1, env, "I64"};
+      if (strLen{right.error} > 0) { return right; };
+      left <- TcExprRes{"I64", right.pos, ""};
+    };
+    return left;
+  };
+
+  tcSynthAnd : (toks : List<String>, pos : Int, env : String, expected : String) -> TcExprRes := {
+    mut left := tcSynthBit{toks, pos, env, expected};
+    if (strLen{left.error} > 0) { return left; };
+    while (tcTokAt{toks, left.pos} == "OP:&&") {
+      right := tcSynthBit{toks, left.pos + 1, env, "BOOL"};
+      if (strLen{right.error} > 0) { return right; };
+      left <- TcExprRes{"BOOL", right.pos, ""};
+    };
+    return left;
+  };
+
+  tcSynthOr : (toks : List<String>, pos : Int, env : String, expected : String) -> TcExprRes := {
+    mut left := tcSynthAnd{toks, pos, env, expected};
+    if (strLen{left.error} > 0) { return left; };
+    while (tcTokAt{toks, left.pos} == "OP:||") {
+      right := tcSynthAnd{toks, left.pos + 1, env, "BOOL"};
+      if (strLen{right.error} > 0) { return right; };
+      left <- TcExprRes{"BOOL", right.pos, ""};
+    };
+    return left;
+  };
+
+  // ==========================================================================
+  // Bidirectional Block & Statement Checker
+  // ==========================================================================
+
+  tcCheckBlock : (toks : List<String>, startPos : Int, env : String, isFnBody : Bool, fnRetTag : String) -> TcStmtRes := {
+    mut p : Int := startPos;
+    mut curEnv := env;
+    if (tcTokAt{toks, p} == "OP:{") { p <- p + 1; };
+
+    while (tcTokAt{toks, p} != "OP:}" && tcTokAt{toks, p} != "EOF:") {
+      t := tcTokAt{toks, p};
+      if (t == "KW:package" || t == "KW:using") {
+        while (tcTokAt{toks, p} != "OP:;" && tcTokAt{toks, p} != "EOF:") { p <- p + 1; };
+        if (tcTokAt{toks, p} == "OP:;") { p <- p + 1; };
+      } else if (t == "KW:mut") {
+        vname := tcTokVal{tcTokAt{toks, p + 1}};
+        mut q : Int := p + 2;
+        mut annTag := "";
+        if (tcTokAt{toks, q} == "OP::") {
+          tr := tcParseType{toks, q + 1, curEnv};
+          annTag <- tr.tag;
+          q <- tr.pos;
+        };
+        if (tcTokAt{toks, q} == "OP::=") { q <- q + 1; };
+        init := tcSynthOr{toks, q, curEnv, annTag};
+        if (strLen{init.error} > 0) { return TcStmtRes{init.pos, curEnv, init.error}; };
+        if (strLen{annTag} > 0 && !tcIsAssignable{curEnv, init.ty, annTag}) {
+          return TcStmtRes{init.pos, curEnv, strConcat{"E_SELFHOST_TYPE: cannot initialize ", strConcat{vname, strConcat{" : ", strConcat{annTag, strConcat{" with ", init.ty}}}}}};
+        };
+        mut finalTag := init.ty;
+        if (strLen{annTag} > 0) { finalTag <- annTag; };
+        curEnv <- tcInsert{curEnv, vname, finalTag};
+        curEnv <- tcInsert{curEnv, strConcat{"@mut:", vname}, "YES"};
+        p <- init.pos;
+        if (tcTokAt{toks, p} == "OP:;") { p <- p + 1; };
+      } else if (t == "KW:break" || t == "KW:continue") {
+        p <- p + 1;
+        if (tcTokAt{toks, p} == "OP:;") { p <- p + 1; };
+      } else if (t == "KW:return") {
+        if (tcTokAt{toks, p + 1} == "OP:;") {
+          p <- p + 2;
+        } else {
+          rv := tcSynthOr{toks, p + 1, curEnv, fnRetTag};
+          if (strLen{rv.error} > 0) { return TcStmtRes{rv.pos, curEnv, rv.error}; };
+          if (strLen{fnRetTag} > 0 && fnRetTag != "UNIT" && !tcIsAssignable{curEnv, rv.ty, fnRetTag}) {
+            return TcStmtRes{rv.pos, curEnv, strConcat{"E_SELFHOST_RET: return type mismatch: expected ", strConcat{fnRetTag, strConcat{", got ", rv.ty}}}};
+          };
+          p <- rv.pos;
+          if (tcTokAt{toks, p} == "OP:;") { p <- p + 1; };
+        };
+      } else if (t == "OP:@" && (tcTokAt{toks, p + 1} == "ID:parallel" || tcTokAt{toks, p + 1} == "ID:simd") && tcTokAt{toks, p + 2} == "KW:for") {
+        mut q : Int := p + 3;
+        if (tcTokAt{toks, q} == "OP:(") { q <- q + 1; };
+        ivar := tcTokVal{tcTokAt{toks, q}};
+        q <- q + 2; // skip ivar and `in`
+        sE := tcSynthOr{toks, q, curEnv, "I64"};
+        if (strLen{sE.error} > 0) { return TcStmtRes{sE.pos, curEnv, sE.error}; };
+        q <- sE.pos;
+        if (tcTokAt{toks, q} == "OP:..") { q <- q + 1; };
+        eE := tcSynthOr{toks, q, curEnv, "I64"};
+        if (strLen{eE.error} > 0) { return TcStmtRes{eE.pos, curEnv, eE.error}; };
+        q <- eE.pos;
+        if (tcTokAt{toks, q} == "OP:)") { q <- q + 1; };
+        loopEnv := tcInsert{curEnv, ivar, "I64"};
+        body := tcCheckBlock{toks, q, loopEnv, false, fnRetTag};
+        if (strLen{body.error} > 0) { return body; };
+        p <- body.pos;
+        if (tcTokAt{toks, p} == "OP:;") { p <- p + 1; };
+      } else if (t == "KW:while") {
+        mut q : Int := p + 1;
+        if (tcTokAt{toks, q} == "OP:(") { q <- q + 1; };
+        cond := tcSynthOr{toks, q, curEnv, "BOOL"};
+        if (strLen{cond.error} > 0) { return TcStmtRes{cond.pos, curEnv, cond.error}; };
+        if (cond.ty != "BOOL") {
+          return TcStmtRes{cond.pos, curEnv, strConcat{"E_SELFHOST_COND: while condition must be Bool, got ", cond.ty}};
+        };
+        q <- cond.pos;
+        if (tcTokAt{toks, q} == "OP:)") { q <- q + 1; };
+        body := tcCheckBlock{toks, q, curEnv, false, fnRetTag};
+        if (strLen{body.error} > 0) { return body; };
+        p <- body.pos;
+        if (tcTokAt{toks, p} == "OP:;") { p <- p + 1; };
+      } else if (t == "KW:if") {
+        mut q : Int := p + 1;
+        if (tcTokAt{toks, q} == "OP:(") { q <- q + 1; };
+        cond := tcSynthOr{toks, q, curEnv, "BOOL"};
+        if (strLen{cond.error} > 0) { return TcStmtRes{cond.pos, curEnv, cond.error}; };
+        if (cond.ty != "BOOL") {
+          return TcStmtRes{cond.pos, curEnv, strConcat{"E_SELFHOST_COND: if condition must be Bool, got ", cond.ty}};
+        };
+        q <- cond.pos;
+        if (tcTokAt{toks, q} == "OP:)") { q <- q + 1; };
+        thenB := tcCheckBlock{toks, q, curEnv, isFnBody, fnRetTag};
+        if (strLen{thenB.error} > 0) { return thenB; };
+        q <- thenB.pos;
+        while (tcTokAt{toks, q} == "KW:else" && tcTokAt{toks, q + 1} == "KW:if") {
+          mut eq : Int := q + 2;
+          if (tcTokAt{toks, eq} == "OP:(") { eq <- eq + 1; };
+          ec := tcSynthOr{toks, eq, curEnv, "BOOL"};
+          if (strLen{ec.error} > 0) { return TcStmtRes{ec.pos, curEnv, ec.error}; };
+          if (ec.ty != "BOOL") {
+            return TcStmtRes{ec.pos, curEnv, strConcat{"E_SELFHOST_COND: else-if condition must be Bool, got ", ec.ty}};
+          };
+          eq <- ec.pos;
+          if (tcTokAt{toks, eq} == "OP:)") { eq <- eq + 1; };
+          eb := tcCheckBlock{toks, eq, curEnv, isFnBody, fnRetTag};
+          if (strLen{eb.error} > 0) { return eb; };
+          q <- eb.pos;
+        };
+        if (tcTokAt{toks, q} == "KW:else") {
+          elseB := tcCheckBlock{toks, q + 1, curEnv, isFnBody, fnRetTag};
+          if (strLen{elseB.error} > 0) { return elseB; };
+          q <- elseB.pos;
+        };
+        p <- q;
+        if (tcTokAt{toks, p} == "OP:;") { p <- p + 1; };
+      } else if (tcTokKind{t} == "ID" && tcTokAt{toks, p + 1} == "OP:[") {
+        // Check for in-place index assignment `a[i] <- v;`
+        idxE := tcSynthOr{toks, p + 2, curEnv, "I64"};
+        if (strLen{idxE.error} > 0) { return TcStmtRes{idxE.pos, curEnv, idxE.error}; };
+        mut aq : Int := idxE.pos;
+        if (tcTokAt{toks, aq} == "OP:]") { aq <- aq + 1; };
+        if (tcTokAt{toks, aq} == "OP:<-") {
+          vname := tcTokVal{t};
+          lty := tcLookup{curEnv, vname};
+          mut elemTy := "I64";
+          if (lty == "LIST_F64") { elemTy <- "F64"; }
+          else if (lty == "LIST_F32") { elemTy <- "F32"; }
+          else if (lty == "LIST_U8") { elemTy <- "U8"; }
+          else if (lty == "LIST_STR") { elemTy <- "STR"; };
+          rhs := tcSynthOr{toks, aq + 1, curEnv, elemTy};
+          if (strLen{rhs.error} > 0) { return TcStmtRes{rhs.pos, curEnv, rhs.error}; };
+          if (!tcIsAssignable{curEnv, rhs.ty, elemTy}) {
+            return TcStmtRes{rhs.pos, curEnv, strConcat{"E_SELFHOST_TYPE: cannot store ", strConcat{rhs.ty, strConcat{" in ", lty}}}};
+          };
+          p <- rhs.pos;
+          if (tcTokAt{toks, p} == "OP:;") { p <- p + 1; };
+        } else {
+          p <- aq;
+          if (tcTokAt{toks, p} == "OP:;") { p <- p + 1; };
+        };
+      } else if (tcTokKind{t} == "ID" && tcTokAt{toks, p + 1} == "OP:." && tcTokAt{toks, p + 3} == "OP:<-") {
+        // In-place mutable struct field assignment `p.x <- v;`
+        vname := tcTokVal{t};
+        fname := tcTokVal{tcTokAt{toks, p + 2}};
+        vty := tcLookup{curEnv, vname};
+        isMutRef := strStartsWith{vty, "MUTREF:"};
+        if (!isMutRef && tcLookup{curEnv, strConcat{"@mut:", vname}} != "YES") {
+          return TcStmtRes{p, curEnv, strConcat{"E_SELFHOST_IMMUT: cannot mutate field of immutable binding ", vname}};
+        };
+        mut baseVty := vty;
+        if (isMutRef) { baseVty <- strSlice{vty, 7, strLen{vty}}; };
+        mut fty := "";
+        if (strStartsWith{baseVty, "CTX:"}) {
+          fty <- tcLookup{curEnv, strConcat{strSlice{baseVty, 4, strLen{baseVty}}, strConcat{".", fname}}};
+        };
+        rhs := tcSynthOr{toks, p + 4, curEnv, fty};
+        if (strLen{rhs.error} > 0) { return TcStmtRes{rhs.pos, curEnv, rhs.error}; };
+        if (strLen{fty} > 0 && !tcIsAssignable{curEnv, rhs.ty, fty}) {
+          return TcStmtRes{rhs.pos, curEnv, strConcat{"E_SELFHOST_TYPE: cannot assign ", strConcat{rhs.ty, strConcat{" to field ", fname}}}};
+        };
+        p <- rhs.pos;
+        if (tcTokAt{toks, p} == "OP:;") { p <- p + 1; };
+      } else if (tcTokKind{t} == "ID" && tcTokAt{toks, p + 1} == "OP:<-") {
+        vname := tcTokVal{t};
+        rawVty := tcLookup{curEnv, vname};
+        isMutRef := strStartsWith{rawVty, "MUTREF:"};
+        if (!isMutRef && tcLookup{curEnv, strConcat{"@mut:", vname}} != "YES") {
+          return TcStmtRes{p, curEnv, strConcat{"E_SELFHOST_IMMUT: cannot reassign immutable binding ", vname}};
+        };
+        mut vty := rawVty;
+        if (isMutRef) { vty <- strSlice{rawVty, 7, strLen{rawVty}}; };
+        rhs := tcSynthOr{toks, p + 2, curEnv, vty};
+        if (strLen{rhs.error} > 0) { return TcStmtRes{rhs.pos, curEnv, rhs.error}; };
+        if (strLen{vty} > 0 && !tcIsAssignable{curEnv, rhs.ty, vty}) {
+          return TcStmtRes{rhs.pos, curEnv, strConcat{"E_SELFHOST_TYPE: cannot assign ", strConcat{rhs.ty, strConcat{" to ", strConcat{vname, strConcat{" : ", vty}}}}}};
+        };
+        p <- rhs.pos;
+        if (tcTokAt{toks, p} == "OP:;") { p <- p + 1; };
+      } else if (tcTokKind{t} == "ID" && (tcTokAt{toks, p + 1} == "OP::=" || tcTokAt{toks, p + 1} == "OP::")) {
+        vname := tcTokVal{t};
+        mut q : Int := p + 1;
+        mut annTag := "";
+        if (tcTokAt{toks, q} == "OP::") {
+          tr := tcParseType{toks, q + 1, curEnv};
+          annTag <- tr.tag;
+          q <- tr.pos;
+        };
+        if (tcTokAt{toks, q} == "OP::=") { q <- q + 1; };
+        init := tcSynthOr{toks, q, curEnv, annTag};
+        if (strLen{init.error} > 0) { return TcStmtRes{init.pos, curEnv, init.error}; };
+        if (strLen{annTag} > 0 && !tcIsAssignable{curEnv, init.ty, annTag}) {
+          return TcStmtRes{init.pos, curEnv, strConcat{"E_SELFHOST_TYPE: cannot bind ", strConcat{vname, strConcat{" : ", strConcat{annTag, strConcat{" to ", init.ty}}}}}};
+        };
+        mut finalTag := init.ty;
+        if (strLen{annTag} > 0) { finalTag <- annTag; };
+        curEnv <- tcInsert{curEnv, vname, finalTag};
+        curEnv <- tcInsert{curEnv, strConcat{"@mut:", vname}, "NO"};
+        p <- init.pos;
+        if (tcTokAt{toks, p} == "OP:;") { p <- p + 1; };
+      } else {
+        mut expExpr := "";
+        if (isFnBody && fnRetTag != "UNIT") { expExpr <- fnRetTag; };
+        e := tcSynthOr{toks, p, curEnv, expExpr};
+        if (strLen{e.error} > 0) { return TcStmtRes{e.pos, curEnv, e.error}; };
+        p <- e.pos;
+        if (tcTokAt{toks, p} == "OP:;") { p <- p + 1; };
+        if (isFnBody && fnRetTag != "UNIT" && tcTokAt{toks, p} == "OP:}") {
+          if (!tcIsAssignable{curEnv, e.ty, fnRetTag}) {
+            return TcStmtRes{p, curEnv, strConcat{"E_SELFHOST_RET: implicit return mismatch: expected ", strConcat{fnRetTag, strConcat{", got ", e.ty}}}};
+          };
+        };
+      };
+    };
+
+    if (tcTokAt{toks, p} == "OP:}") { p <- p + 1; };
+    return TcStmtRes{p, curEnv, ""};
+  };
+
+  // ==========================================================================
+  // Top-Level Bidirectional Module Type Checker
+  // ==========================================================================
+
+  typecheckTokens : (toks : List<String>) -> TypeCheckResult := {
+    mut p : Int := 0;
+    if (tcTokAt{toks, p} == "OP:{") { p <- p + 1; };
+
+    mut env : String := ";";
+    mut fnCount : Int := 0;
+    mut ctxCount : Int := 0;
+    mut sumCount : Int := 0;
+
+    // Pass 1A: Collect sealed sum names first so Context fields & fn signatures can reference them
+    mut sp : Int := p;
+    mut spDepth : Int := 0;
+    while (tcTokAt{toks, sp} != "EOF:") {
+      stk := tcTokAt{toks, sp};
+      if (stk == "OP:{") {
+        spDepth <- spDepth + 1;
+        sp <- sp + 1;
+      } else if (stk == "OP:}") {
+        if (spDepth == 0) {
+          sp <- listLen{toks};
+        } else {
+          spDepth <- spDepth - 1;
+          sp <- sp + 1;
+        };
+      } else if (spDepth == 0 && stk == "KW:sealed") {
+        sname := tcTokVal{tcTokAt{toks, sp + 1}};
+        if (strLen{tcLookup{env, strConcat{"@sum:", sname}}} > 0) {
+          return TypeCheckResult{false, strConcat{"E_SELFHOST_DUP_SUM: duplicate sealed sum ", sname}, fnCount, ctxCount, sumCount};
+        };
+        mut q : Int := sp + 2;
+        if (tcTokAt{toks, q} == "OP::=") { q <- q + 1; };
+        mut varsCsv := "";
+        mut vc : Int := 0;
+        while (tcTokAt{toks, q} != "OP:;" && tcTokAt{toks, q} != "EOF:") {
+          if (tcTokKind{tcTokAt{toks, q}} == "ID") {
+            vname := tcTokVal{tcTokAt{toks, q}};
+            if (vc == 0) { varsCsv <- vname; }
+            else { varsCsv <- strConcat{varsCsv, strConcat{",", vname}}; };
+            prevP := tcLookup{env, strConcat{"@parents:", vname}};
+            nextP := strConcat{prevP, strConcat{"|", strConcat{sname, "|"}}};
+            env <- tcInsert{env, strConcat{"@parents:", vname}, nextP};
+            vc <- vc + 1;
+          };
+          q <- q + 1;
+        };
+        env <- tcInsert{env, strConcat{"@sum:", sname}, varsCsv};
+        sumCount <- sumCount + 1;
+        if (tcTokAt{toks, q} == "OP:;") { q <- q + 1; };
+        sp <- q;
+      } else {
+        sp <- sp + 1;
+      };
+    };
+
+    // Pass 1B: Collect Context definitions & top-level function signatures
+    mut scanPos : Int := p;
+    while (tcTokAt{toks, scanPos} != "OP:}" && tcTokAt{toks, scanPos} != "EOF:") {
+      t := tcTokAt{toks, scanPos};
+      if (t == "OP:@" && tcTokAt{toks, scanPos + 1} == "ID:op_overload" && tcTokAt{toks, scanPos + 2} == "OP:(") {
+        tgt := tcTokVal{tcTokAt{toks, scanPos + 3}};
+        opSym := tcTokVal{tcTokAt{toks, scanPos + 5}};
+        ta := tcParseType{toks, scanPos + 7, env};
+        tb := tcParseType{toks, ta.pos + 1, env};
+        env <- tcInsert{env, strConcat{"@op:", strConcat{opSym, strConcat{":", strConcat{ta.tag, strConcat{":", tb.tag}}}}}, tgt};
+        mut q : Int := tb.pos;
+        while (tcTokAt{toks, q} != "OP:;" && tcTokAt{toks, q} != "EOF:") { q <- q + 1; };
+        if (tcTokAt{toks, q} == "OP:;") { q <- q + 1; };
+        scanPos <- q;
+      } else if (t == "OP:@") {
+        scanPos <- scanPos + 2;
+        if (tcTokAt{toks, scanPos} == "OP:(") {
+          while (tcTokAt{toks, scanPos} != "OP:)" && tcTokAt{toks, scanPos} != "EOF:") { scanPos <- scanPos + 1; };
+          if (tcTokAt{toks, scanPos} == "OP:)") { scanPos <- scanPos + 1; };
+        } else if (tcTokAt{toks, scanPos} == "OP:{") {
+          while (tcTokAt{toks, scanPos} != "OP:}" && tcTokAt{toks, scanPos} != "EOF:") { scanPos <- scanPos + 1; };
+          if (tcTokAt{toks, scanPos} == "OP:}") { scanPos <- scanPos + 1; };
+        };
+      } else if (t == "KW:extern") {
+        mut q : Int := scanPos + 1;
+        if (tcTokKind{tcTokAt{toks, q}} == "STR") { q <- q + 1; };
+        ename := tcTokVal{tcTokAt{toks, q}};
+        q <- q + 1;
+        if (tcTokAt{toks, q} == "OP::") { q <- q + 1; };
+        if (tcTokAt{toks, q} == "OP:(") { q <- q + 1; };
+        mut ptypesCsv := "";
+        mut pc : Int := 0;
+        while (tcTokAt{toks, q} != "OP:)" && tcTokAt{toks, q} != "EOF:") {
+          q <- q + 1;
+          mut ptag := "I64";
+          if (tcTokAt{toks, q} == "OP::") {
+            tr := tcParseType{toks, q + 1, env};
+            ptag <- tr.tag;
+            q <- tr.pos;
+          };
+          if (pc == 0) { ptypesCsv <- ptag; }
+          else { ptypesCsv <- strConcat{ptypesCsv, strConcat{",", ptag}}; };
+          pc <- pc + 1;
+          if (tcTokAt{toks, q} == "OP:,") { q <- q + 1; };
+        };
+        if (tcTokAt{toks, q} == "OP:)") { q <- q + 1; };
+        mut rtag := "UNIT";
+        if (tcTokAt{toks, q} == "OP:->") {
+          rt := tcParseType{toks, q + 1, env};
+          rtag <- rt.tag;
+          q <- rt.pos;
+        };
+        if (tcTokAt{toks, q} == "OP:;") { q <- q + 1; };
+        env <- tcInsert{env, strConcat{"@fn_params:", ename}, ptypesCsv};
+        env <- tcInsert{env, strConcat{"@fn_ret:", ename}, rtag};
+        fnCount <- fnCount + 1;
+        scanPos <- q;
+      } else if (t == "KW:package" || t == "KW:using" || t == "KW:sealed" || t == "KW:theorem" || t == "KW:axiom") {
+        while (tcTokAt{toks, scanPos} != "OP:;" && tcTokAt{toks, scanPos} != "EOF:") { scanPos <- scanPos + 1; };
+        if (tcTokAt{toks, scanPos} == "OP:;") { scanPos <- scanPos + 1; };
+      } else if (tcTokKind{t} == "ID" && tcTokAt{toks, scanPos + 1} == "OP::=" && tcTokAt{toks, scanPos + 2} == "OP:{") {
+        cname := tcTokVal{t};
+        if (strLen{tcLookup{env, strConcat{"@ctx_def:", cname}}} > 0) {
+          return TypeCheckResult{false, strConcat{"E_SELFHOST_DUP_CTX: duplicate context ", cname}, fnCount, ctxCount, sumCount};
+        };
+        mut q : Int := scanPos + 3;
+        mut ftypesCsv := "";
+        mut fc : Int := 0;
+        while (tcTokAt{toks, q} != "OP:}" && tcTokAt{toks, q} != "EOF:") {
+          if (tcTokKind{tcTokAt{toks, q}} == "ID" && tcTokAt{toks, q + 1} == "OP::") {
+            fname := tcTokVal{tcTokAt{toks, q}};
+            tr := tcParseType{toks, q + 2, env};
+            env <- tcInsert{env, strConcat{cname, strConcat{".", fname}}, tr.tag};
+            if (fc == 0) { ftypesCsv <- tr.tag; }
+            else { ftypesCsv <- strConcat{ftypesCsv, strConcat{",", tr.tag}}; };
+            fc <- fc + 1;
+            q <- tr.pos;
+            if (tcTokAt{toks, q} == "OP:;") { q <- q + 1; };
+          } else {
+            q <- q + 1;
+          };
+        };
+        if (tcTokAt{toks, q} != "OP:}") {
+          return TypeCheckResult{false, strConcat{"E_SELFHOST_UNCLOSED_CTX: unclosed context ", cname}, fnCount, ctxCount, sumCount};
+        };
+        q <- q + 1;
+        if (tcTokAt{toks, q} == "OP:;") { q <- q + 1; };
+        env <- tcInsert{env, strConcat{"@ctx_def:", cname}, "YES"};
+        env <- tcInsert{env, strConcat{"@ctx_ftypes:", cname}, ftypesCsv};
+        ctxCount <- ctxCount + 1;
+        scanPos <- q;
+      } else if (tcIsTopFnDef{toks, scanPos, env}) {
+        fname := tcTokVal{t};
+        if (strLen{tcLookup{env, strConcat{"@fn_ret:", fname}}} > 0) {
+          return TypeCheckResult{false, strConcat{"E_SELFHOST_DUP_FN: duplicate function ", fname}, fnCount, ctxCount, sumCount};
+        };
+        mut q : Int := scanPos + 3;
+        mut ptypesCsv := "";
+        mut pc : Int := 0;
+        while (tcTokAt{toks, q} != "OP:)" && tcTokAt{toks, q} != "EOF:") {
+          q <- q + 1;
+          mut ptag := "I64";
+          if (tcTokAt{toks, q} == "OP::") {
+            tr := tcParseType{toks, q + 1, env};
+            ptag <- tr.tag;
+            q <- tr.pos;
+          };
+          if (pc == 0) { ptypesCsv <- ptag; }
+          else { ptypesCsv <- strConcat{ptypesCsv, strConcat{",", ptag}}; };
+          pc <- pc + 1;
+          if (tcTokAt{toks, q} == "OP:,") { q <- q + 1; };
+        };
+        if (tcTokAt{toks, q} != "OP:)") {
+          return TypeCheckResult{false, strConcat{"E_SELFHOST_SYNTAX: missing ')' in signature of ", fname}, fnCount, ctxCount, sumCount};
+        };
+        q <- q + 1;
+        if (tcTokAt{toks, q} != "OP:->") {
+          return TypeCheckResult{false, strConcat{"E_SELFHOST_SYNTAX: missing '->' in signature of ", fname}, fnCount, ctxCount, sumCount};
+        };
+        rt := tcParseType{toks, q + 1, env};
+        q <- rt.pos;
+        if (tcTokAt{toks, q} == "OP::=") { q <- q + 1; };
+        if (tcTokAt{toks, q} != "OP:{") {
+          return TypeCheckResult{false, strConcat{"E_SELFHOST_SYNTAX: missing body '{' for ", fname}, fnCount, ctxCount, sumCount};
+        };
+        mut bd : Int := 1;
+        q <- q + 1;
+        while (bd > 0 && tcTokAt{toks, q} != "EOF:") {
+          if (tcTokAt{toks, q} == "OP:{") { bd <- bd + 1; }
+          else if (tcTokAt{toks, q} == "OP:}") { bd <- bd - 1; };
+          q <- q + 1;
+        };
+        if (bd != 0) {
+          return TypeCheckResult{false, strConcat{"E_SELFHOST_UNCLOSED_FN: unclosed body in ", fname}, fnCount, ctxCount, sumCount};
+        };
+        if (tcTokAt{toks, q} == "OP:;") { q <- q + 1; };
+        env <- tcInsert{env, strConcat{"@fn_params:", fname}, ptypesCsv};
+        env <- tcInsert{env, strConcat{"@fn_ret:", fname}, rt.tag};
+        fnCount <- fnCount + 1;
+        scanPos <- q;
+      } else {
+        scanPos <- scanPos + 1;
+      };
+    };
+
+    // Pass 2: Bidirectional check of every top-level function body & script statement
+    mut curPos : Int := p;
+    mut scriptEnv := env;
+    while (tcTokAt{toks, curPos} != "OP:}" && tcTokAt{toks, curPos} != "EOF:") {
+      t := tcTokAt{toks, curPos};
+      if (t == "OP:@" && tcTokAt{toks, curPos + 1} == "ID:op_overload") {
+        while (tcTokAt{toks, curPos} != "OP:;" && tcTokAt{toks, curPos} != "EOF:") { curPos <- curPos + 1; };
+        if (tcTokAt{toks, curPos} == "OP:;") { curPos <- curPos + 1; };
+      } else if (t == "OP:@" && (tcTokAt{toks, curPos + 1} == "ID:parallel" || tcTokAt{toks, curPos + 1} == "ID:simd") && tcTokAt{toks, curPos + 2} == "KW:for") {
+        mut q : Int := curPos + 3;
+        if (tcTokAt{toks, q} == "OP:(") { q <- q + 1; };
+        ivar := tcTokVal{tcTokAt{toks, q}};
+        q <- q + 2;
+        sE := tcSynthOr{toks, q, scriptEnv, "I64"};
+        if (strLen{sE.error} > 0) { return TypeCheckResult{false, sE.error, fnCount, ctxCount, sumCount}; };
+        q <- sE.pos;
+        if (tcTokAt{toks, q} == "OP:..") { q <- q + 1; };
+        eE := tcSynthOr{toks, q, scriptEnv, "I64"};
+        if (strLen{eE.error} > 0) { return TypeCheckResult{false, eE.error, fnCount, ctxCount, sumCount}; };
+        q <- eE.pos;
+        if (tcTokAt{toks, q} == "OP:)") { q <- q + 1; };
+        loopEnv := tcInsert{scriptEnv, ivar, "I64"};
+        body := tcCheckBlock{toks, q, loopEnv, false, "UNIT"};
+        if (strLen{body.error} > 0) { return TypeCheckResult{false, body.error, fnCount, ctxCount, sumCount}; };
+        curPos <- body.pos;
+        if (tcTokAt{toks, curPos} == "OP:;") { curPos <- curPos + 1; };
+      } else if (t == "OP:@") {
+        curPos <- curPos + 2;
+        if (tcTokAt{toks, curPos} == "OP:(") {
+          while (tcTokAt{toks, curPos} != "OP:)" && tcTokAt{toks, curPos} != "EOF:") { curPos <- curPos + 1; };
+          if (tcTokAt{toks, curPos} == "OP:)") { curPos <- curPos + 1; };
+        } else if (tcTokAt{toks, curPos} == "OP:{") {
+          while (tcTokAt{toks, curPos} != "OP:}" && tcTokAt{toks, curPos} != "EOF:") { curPos <- curPos + 1; };
+          if (tcTokAt{toks, curPos} == "OP:}") { curPos <- curPos + 1; };
+        };
+      } else if (t == "KW:extern" || t == "KW:package" || t == "KW:using" || t == "KW:sealed" || t == "KW:theorem" || t == "KW:axiom") {
+        while (tcTokAt{toks, curPos} != "OP:;" && tcTokAt{toks, curPos} != "EOF:") { curPos <- curPos + 1; };
+        if (tcTokAt{toks, curPos} == "OP:;") { curPos <- curPos + 1; };
+      } else if (tcTokKind{t} == "ID" && tcTokAt{toks, curPos + 1} == "OP::=" && tcTokAt{toks, curPos + 2} == "OP:{") {
+        mut q : Int := curPos + 3;
+        while (tcTokAt{toks, q} != "OP:}" && tcTokAt{toks, q} != "EOF:") { q <- q + 1; };
+        if (tcTokAt{toks, q} == "OP:}") { q <- q + 1; };
+        if (tcTokAt{toks, q} == "OP:;") { q <- q + 1; };
+        curPos <- q;
+      } else if (tcIsTopFnDef{toks, curPos, env}) {
+        fname := tcTokVal{t};
+        mut q : Int := curPos + 3;
+        mut fnEnv := env;
+        while (tcTokAt{toks, q} != "OP:)" && tcTokAt{toks, q} != "EOF:") {
+          pname := tcTokVal{tcTokAt{toks, q}};
+          q <- q + 1;
+          mut ptag := "I64";
+          if (tcTokAt{toks, q} == "OP::") {
+            tr := tcParseType{toks, q + 1, env};
+            ptag <- tr.tag;
+            q <- tr.pos;
+          };
+          fnEnv <- tcInsert{fnEnv, pname, ptag};
+          if (tcTokAt{toks, q} == "OP:,") { q <- q + 1; };
+        };
+        if (tcTokAt{toks, q} == "OP:)") { q <- q + 1; };
+        if (tcTokAt{toks, q} == "OP:->") { q <- q + 1; };
+        rt := tcParseType{toks, q, env};
+        q <- rt.pos;
+        if (tcTokAt{toks, q} == "OP::=") { q <- q + 1; };
+        bres := tcCheckBlock{toks, q, fnEnv, true, rt.tag};
+        if (strLen{bres.error} > 0) {
+          return TypeCheckResult{false, bres.error, fnCount, ctxCount, sumCount};
+        };
+        curPos <- bres.pos;
+        if (tcTokAt{toks, curPos} == "OP:;") { curPos <- curPos + 1; };
+      } else {
+        // Check a single top-level script statement via mini check
+        if (t == "KW:mut") {
+          vname := tcTokVal{tcTokAt{toks, curPos + 1}};
+          mut q : Int := curPos + 2;
+          mut annTag := "";
+          if (tcTokAt{toks, q} == "OP::") {
+            tr := tcParseType{toks, q + 1, scriptEnv};
+            annTag <- tr.tag;
+            q <- tr.pos;
+          };
+          if (tcTokAt{toks, q} == "OP::=") { q <- q + 1; };
+          init := tcSynthOr{toks, q, scriptEnv, annTag};
+          if (strLen{init.error} > 0) { return TypeCheckResult{false, init.error, fnCount, ctxCount, sumCount}; };
+          if (strLen{annTag} > 0 && !tcIsAssignable{scriptEnv, init.ty, annTag}) {
+            return TypeCheckResult{false, strConcat{"E_SELFHOST_TYPE: cannot initialize ", strConcat{vname, strConcat{" : ", strConcat{annTag, strConcat{" with ", init.ty}}}}}, fnCount, ctxCount, sumCount};
+          };
+          mut finalTag := init.ty;
+          if (strLen{annTag} > 0) { finalTag <- annTag; };
+          scriptEnv <- tcInsert{scriptEnv, vname, finalTag};
+          scriptEnv <- tcInsert{scriptEnv, strConcat{"@mut:", vname}, "YES"};
+          curPos <- init.pos;
+          if (tcTokAt{toks, curPos} == "OP:;") { curPos <- curPos + 1; };
+        } else if (t == "KW:while") {
+          mut q : Int := curPos + 1;
+          if (tcTokAt{toks, q} == "OP:(") { q <- q + 1; };
+          cond := tcSynthOr{toks, q, scriptEnv, "BOOL"};
+          if (strLen{cond.error} > 0) { return TypeCheckResult{false, cond.error, fnCount, ctxCount, sumCount}; };
+          if (cond.ty != "BOOL") {
+            return TypeCheckResult{false, strConcat{"E_SELFHOST_COND: while condition must be Bool, got ", cond.ty}, fnCount, ctxCount, sumCount};
+          };
+          q <- cond.pos;
+          if (tcTokAt{toks, q} == "OP:)") { q <- q + 1; };
+          body := tcCheckBlock{toks, q, scriptEnv, false, "UNIT"};
+          if (strLen{body.error} > 0) { return TypeCheckResult{false, body.error, fnCount, ctxCount, sumCount}; };
+          curPos <- body.pos;
+          if (tcTokAt{toks, curPos} == "OP:;") { curPos <- curPos + 1; };
+        } else if (t == "KW:if") {
+          mut q : Int := curPos + 1;
+          if (tcTokAt{toks, q} == "OP:(") { q <- q + 1; };
+          cond := tcSynthOr{toks, q, scriptEnv, "BOOL"};
+          if (strLen{cond.error} > 0) { return TypeCheckResult{false, cond.error, fnCount, ctxCount, sumCount}; };
+          if (cond.ty != "BOOL") {
+            return TypeCheckResult{false, strConcat{"E_SELFHOST_COND: if condition must be Bool, got ", cond.ty}, fnCount, ctxCount, sumCount};
+          };
+          q <- cond.pos;
+          if (tcTokAt{toks, q} == "OP:)") { q <- q + 1; };
+          thenB := tcCheckBlock{toks, q, scriptEnv, false, "UNIT"};
+          if (strLen{thenB.error} > 0) { return TypeCheckResult{false, thenB.error, fnCount, ctxCount, sumCount}; };
+          q <- thenB.pos;
+          while (tcTokAt{toks, q} == "KW:else" && tcTokAt{toks, q + 1} == "KW:if") {
+            mut eq : Int := q + 2;
+            if (tcTokAt{toks, eq} == "OP:(") { eq <- eq + 1; };
+            ec := tcSynthOr{toks, eq, scriptEnv, "BOOL"};
+            if (strLen{ec.error} > 0) { return TypeCheckResult{false, ec.error, fnCount, ctxCount, sumCount}; };
+            if (ec.ty != "BOOL") {
+              return TypeCheckResult{false, strConcat{"E_SELFHOST_COND: else-if condition must be Bool, got ", ec.ty}, fnCount, ctxCount, sumCount};
+            };
+            eq <- ec.pos;
+            if (tcTokAt{toks, eq} == "OP:)") { eq <- eq + 1; };
+            eb := tcCheckBlock{toks, eq, scriptEnv, false, "UNIT"};
+            if (strLen{eb.error} > 0) { return TypeCheckResult{false, eb.error, fnCount, ctxCount, sumCount}; };
+            q <- eb.pos;
+          };
+          if (tcTokAt{toks, q} == "KW:else") {
+            elseB := tcCheckBlock{toks, q + 1, scriptEnv, false, "UNIT"};
+            if (strLen{elseB.error} > 0) { return TypeCheckResult{false, elseB.error, fnCount, ctxCount, sumCount}; };
+            q <- elseB.pos;
+          };
+          curPos <- q;
+          if (tcTokAt{toks, curPos} == "OP:;") { curPos <- curPos + 1; };
+        } else if (tcTokKind{t} == "ID" && tcTokAt{toks, curPos + 1} == "OP:[") {
+          idxE := tcSynthOr{toks, curPos + 2, scriptEnv, "I64"};
+          if (strLen{idxE.error} > 0) { return TypeCheckResult{false, idxE.error, fnCount, ctxCount, sumCount}; };
+          mut aq : Int := idxE.pos;
+          if (tcTokAt{toks, aq} == "OP:]") { aq <- aq + 1; };
+          if (tcTokAt{toks, aq} == "OP:<-") {
+            vname := tcTokVal{t};
+            lty := tcLookup{scriptEnv, vname};
+            mut elemTy := "I64";
+            if (lty == "LIST_F64") { elemTy <- "F64"; }
+            else if (lty == "LIST_F32") { elemTy <- "F32"; }
+            else if (lty == "LIST_U8") { elemTy <- "U8"; }
+            else if (lty == "LIST_STR") { elemTy <- "STR"; };
+            rhs := tcSynthOr{toks, aq + 1, scriptEnv, elemTy};
+            if (strLen{rhs.error} > 0) { return TypeCheckResult{false, rhs.error, fnCount, ctxCount, sumCount}; };
+            if (!tcIsAssignable{scriptEnv, rhs.ty, elemTy}) {
+              return TypeCheckResult{false, strConcat{"E_SELFHOST_TYPE: cannot store ", strConcat{rhs.ty, strConcat{" in ", lty}}}, fnCount, ctxCount, sumCount};
+            };
+            curPos <- rhs.pos;
+            if (tcTokAt{toks, curPos} == "OP:;") { curPos <- curPos + 1; };
+          } else {
+            curPos <- aq;
+            if (tcTokAt{toks, curPos} == "OP:;") { curPos <- curPos + 1; };
+          };
+        } else if (tcTokKind{t} == "ID" && tcTokAt{toks, curPos + 1} == "OP:." && tcTokAt{toks, curPos + 3} == "OP:<-") {
+          vname := tcTokVal{t};
+          fname := tcTokVal{tcTokAt{toks, curPos + 2}};
+          if (tcLookup{scriptEnv, strConcat{"@mut:", vname}} != "YES") {
+            return TypeCheckResult{false, strConcat{"E_SELFHOST_IMMUT: cannot mutate field of immutable binding ", vname}, fnCount, ctxCount, sumCount};
+          };
+          vty := tcLookup{scriptEnv, vname};
+          mut fty := "";
+          if (strStartsWith{vty, "CTX:"}) {
+            fty <- tcLookup{scriptEnv, strConcat{strSlice{vty, 4, strLen{vty}}, strConcat{".", fname}}};
+          };
+          rhs := tcSynthOr{toks, curPos + 4, scriptEnv, fty};
+          if (strLen{rhs.error} > 0) { return TypeCheckResult{false, rhs.error, fnCount, ctxCount, sumCount}; };
+          if (strLen{fty} > 0 && !tcIsAssignable{scriptEnv, rhs.ty, fty}) {
+            return TypeCheckResult{false, strConcat{"E_SELFHOST_TYPE: cannot assign ", strConcat{rhs.ty, strConcat{" to field ", fname}}}, fnCount, ctxCount, sumCount};
+          };
+          curPos <- rhs.pos;
+          if (tcTokAt{toks, curPos} == "OP:;") { curPos <- curPos + 1; };
+        } else if (tcTokKind{t} == "ID" && tcTokAt{toks, curPos + 1} == "OP:<-") {
+          vname := tcTokVal{t};
+          if (tcLookup{scriptEnv, strConcat{"@mut:", vname}} != "YES") {
+            return TypeCheckResult{false, strConcat{"E_SELFHOST_IMMUT: cannot reassign immutable binding ", vname}, fnCount, ctxCount, sumCount};
+          };
+          vty := tcLookup{scriptEnv, vname};
+          rhs := tcSynthOr{toks, curPos + 2, scriptEnv, vty};
+          if (strLen{rhs.error} > 0) { return TypeCheckResult{false, rhs.error, fnCount, ctxCount, sumCount}; };
+          if (strLen{vty} > 0 && !tcIsAssignable{scriptEnv, rhs.ty, vty}) {
+            return TypeCheckResult{false, strConcat{"E_SELFHOST_TYPE: cannot assign ", strConcat{rhs.ty, strConcat{" to ", strConcat{vname, strConcat{" : ", vty}}}}}, fnCount, ctxCount, sumCount};
+          };
+          curPos <- rhs.pos;
+          if (tcTokAt{toks, curPos} == "OP:;") { curPos <- curPos + 1; };
+        } else if (tcTokKind{t} == "ID" && (tcTokAt{toks, curPos + 1} == "OP::=" || tcTokAt{toks, curPos + 1} == "OP::")) {
+          vname := tcTokVal{t};
+          mut q : Int := curPos + 1;
+          mut annTag := "";
+          if (tcTokAt{toks, q} == "OP::") {
+            tr := tcParseType{toks, q + 1, scriptEnv};
+            annTag <- tr.tag;
+            q <- tr.pos;
+          };
+          if (tcTokAt{toks, q} == "OP::=") { q <- q + 1; };
+          init := tcSynthOr{toks, q, scriptEnv, annTag};
+          if (strLen{init.error} > 0) { return TypeCheckResult{false, init.error, fnCount, ctxCount, sumCount}; };
+          if (strLen{annTag} > 0 && !tcIsAssignable{scriptEnv, init.ty, annTag}) {
+            return TypeCheckResult{false, strConcat{"E_SELFHOST_TYPE: cannot bind ", strConcat{vname, strConcat{" : ", strConcat{annTag, strConcat{" to ", init.ty}}}}}, fnCount, ctxCount, sumCount};
+          };
+          mut finalTag := init.ty;
+          if (strLen{annTag} > 0) { finalTag <- annTag; };
+          scriptEnv <- tcInsert{scriptEnv, vname, finalTag};
+          scriptEnv <- tcInsert{scriptEnv, strConcat{"@mut:", vname}, "NO"};
+          curPos <- init.pos;
+          if (tcTokAt{toks, curPos} == "OP:;") { curPos <- curPos + 1; };
+        } else {
+          e := tcSynthOr{toks, curPos, scriptEnv, ""};
+          if (strLen{e.error} > 0) { return TypeCheckResult{false, e.error, fnCount, ctxCount, sumCount}; };
+          curPos <- e.pos;
+          if (tcTokAt{toks, curPos} == "OP:;") { curPos <- curPos + 1; };
+        };
+      };
+    };
+
+    return TypeCheckResult{true, "", fnCount, ctxCount, sumCount};
+  };
+}

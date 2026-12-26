@@ -1,0 +1,236 @@
+DeduKt Native OS, Networking, Hardware/FFI, GUI, Concurrency & Testing Suite
+
+{
+  using dedukt.io;
+  using dedukt.sys;
+  using dedukt.net;
+  using dedukt.ffi;
+  using dedukt.gui;
+  using dedukt.sync;
+  using dedukt.test;
+
+  testReset{};
+
+  println{"=== 1. Streaming File I/O, FS Metadata & OS Process/Env ==="};
+  tmp := tempDir{};
+  assertTrue{strLen{tmp} > 0, "io: tempDir non-empty"};
+  assertTrue{isDir{tmp}, "io: tempDir is a directory"};
+  assertEqBool{isFile{tmp}, false, "io: tempDir is not a regular file"};
+
+  testDir := pathJoin{tmp, strConcat{"dk_os_test_", intToStr{pid{}}}};
+  mkdirAll{testDir};
+  assertTrue{isDir{testDir}, "io: mkdirAll creates directory"};
+
+  streamPath := pathJoin{testDir, "stream.txt"};
+  wh := fileOpen{streamPath, "wb"};
+  assertTrue{wh > 0, "io: fileOpen write returns valid handle"};
+  w1 := fileWriteStr{wh, "line-one\n"};
+  w2 := fileWriteStr{wh, "line-two\n"};
+  w3 := fileWriteStr{wh, "third"};
+  fileFlush{wh};
+  fileClose{wh};
+  assertEqInt{w1 + w2 + w3, 23, "io: fileWriteStr byte count matches"};
+  assertTrue{isFile{streamPath}, "io: isFile true for created file"};
+  assertEqInt{fileSize{streamPath}, 23, "io: fileSize exact byte count"};
+
+  rh := fileOpen{streamPath, "rb"};
+  assertTrue{rh > 0, "io: fileOpen read returns valid handle"};
+  l1 := fileReadLine{rh};
+  l2 := fileReadLine{rh};
+  chunk := fileReadChunk{rh, 16};
+  fileClose{rh};
+  assertEqStr{l1, "line-one", "io: fileReadLine line 1"};
+  assertEqStr{l2, "line-two", "io: fileReadLine line 2"};
+  assertEqStr{chunk, "third", "io: fileReadChunk remainder"};
+
+  renamedPath := pathJoin{testDir, "renamed.txt"};
+  assertEqBool{renameFile{streamPath, renamedPath}, true, "io: renameFile succeeds"};
+  assertEqBool{fileExists{streamPath}, false, "io: old path removed after rename"};
+  assertEqBool{fileExists{renamedPath}, true, "io: new path exists after rename"};
+  removeFile{renamedPath};
+  assertEqBool{removeDir{testDir}, true, "io: removeDir cleans empty directory"};
+  assertEqBool{isDir{testDir}, false, "io: directory gone after removeDir"};
+
+  assertTrue{pid{} > 0, "sys: pid is positive"};
+  assertEqBool{envSet{"DK_TEST_ENV_VAR", "hello_os"}, true, "sys: envSet succeeds"};
+  assertEqBool{envHas{"DK_TEST_ENV_VAR"}, true, "sys: envHas sees envSet variable"};
+  assertEqStr{envGet{"DK_TEST_ENV_VAR"}, "hello_os", "sys: envGet returns envSet value"};
+
+  t0 := monotonicNs{};
+  sleepMs{15};
+  t1 := monotonicNs{};
+  assertTrue{(t1 - t0) >= 10000000, "sys: sleepMs(15) advances monotonic clock >= 10ms"};
+
+  mut trArgs := listEmptyStr{};
+  trArgs <- listPush{trArgs, "a-z"};
+  trArgs <- listPush{trArgs, "A-Z"};
+  piped := execPipe{"tr", trArgs, "dedukt-os"};
+  assertEqStr{piped, "DEDUKT-OS", "sys: execPipe feeds stdin and captures stdout"};
+
+  println{"=== 2. Networking (DNS, TCP Loopback, HTTP/1.1, UDP) ==="};
+  loIp := dnsResolve{"localhost"};
+  assertEqStr{loIp, "127.0.0.1", "net: dnsResolve localhost -> 127.0.0.1"};
+
+  srv := tcpListen{"127.0.0.1", 0};
+  assertTrue{srv >= 0, "net: tcpListen binds ephemeral port"};
+  port := tcpLocalPort{srv};
+  assertTrue{port > 0, "net: tcpLocalPort returns assigned port"};
+
+  srvTask := taskSpawn{() -> Int := {
+    cfd := tcpAccept{srv};
+    req := tcpRecv{cfd, 256};
+    tcpSend{cfd, strConcat{"ECHO:", req}};
+    tcpClose{cfd};
+    return 1;
+  }};
+
+  cli := tcpConnect{"127.0.0.1", port};
+  assertTrue{cli >= 0, "net: tcpConnect connects to local server"};
+  sentN := tcpSend{cli, "ping-dedukt"};
+  assertEqInt{sentN, 11, "net: tcpSend writes full payload"};
+  reply := tcpRecv{cli, 256};
+  tcpClose{cli};
+  assertEqInt{taskAwait{srvTask}, 1, "net: TCP server task completed"};
+  tcpClose{srv};
+  assertEqStr{reply, "ECHO:ping-dedukt", "net: TCP loopback echo roundtrip"};
+
+  // HTTP/1.1 loopback server + httpGet
+  hsrv := tcpListen{"127.0.0.1", 0};
+  hport := tcpLocalPort{hsrv};
+  hTask := taskSpawn{() -> Int := {
+    cfd := tcpAccept{hsrv};
+    req := tcpRecv{cfd, 1024};
+    mut body := "HTTP/1.1 404 Not Found\r\nContent-Length: 3\r\n\r\nERR";
+    if (strStartsWith{req, "GET /hello HTTP/1.1"}) {
+      body <- "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nWORLD";
+    };
+    tcpSend{cfd, body};
+    tcpClose{cfd};
+    return 1;
+  }};
+  httpResp := httpGet{"127.0.0.1", hport, "/hello"};
+  taskAwait{hTask};
+  tcpClose{hsrv};
+  assertTrue{strStartsWith{httpResp, "HTTP/1.1 200 OK"}, "net: httpGet receives 200 OK"};
+  assertTrue{strEndsWith{httpResp, "WORLD"}, "net: httpGet receives response body"};
+
+  // UDP loopback
+  uSrv := udpBind{"127.0.0.1", 0};
+  uPort := tcpLocalPort{uSrv};
+  uCli := udpBind{"127.0.0.1", 0};
+  assertTrue{uSrv >= 0 && uCli >= 0 && uPort > 0, "net: udpBind allocates sockets"};
+  uSent := udpSendTo{uCli, "127.0.0.1", uPort, "udp-frame-42"};
+  assertEqInt{uSent, 12, "net: udpSendTo transmits datagram"};
+  uGot := udpRecv{uSrv, 128};
+  assertEqStr{uGot, "udp-frame-42", "net: udpRecv receives datagram"};
+  udpClose{uCli};
+  udpClose{uSrv};
+
+  println{"=== 3. Hardware & C-FFI (dlopen/dlsym, Raw Pointers, POSIX FD I/O) ==="};
+  libm := dlOpen{"libm.so.6"};
+  assertTrue{libm > 0, "ffi: dlOpen loads libm.so.6"};
+  symSqrt := dlSym{libm, "sqrt"};
+  assertTrue{symSqrt != 0, "ffi: dlSym resolves sqrt"};
+  sqVal := ffiCallF64_1{symSqrt, 144.0};
+  assertApprox{sqVal, 12.0, 0.000001, "ffi: ffiCallF64_1 invokes libm sqrt(144.0) == 12.0"};
+  dlClose{libm};
+
+  badLib := dlOpen{"/nonexistent/lib_does_not_exist_xyz.so"};
+  assertEqInt{badLib, 0, "ffi: dlOpen returns 0 for missing library"};
+  assertTrue{strLen{dlError{}} > 0, "ffi: dlError reports failure message"};
+
+  bufA := ptrAlloc{64};
+  bufB := ptrAlloc{64};
+  assertTrue{bufA != 0 && bufB != 0, "ffi: ptrAlloc allocates zeroed raw memory"};
+  ptrWriteU8{bufA, 0, 202};
+  ptrWriteU8{bufA, 1, 254};
+  ptrWriteI32{bufA, 4, -123456};
+  ptrWriteI64{bufA, 8, 9876543210123};
+  ptrWriteF64{bufA, 16, 3.14159265};
+  assertEqInt{ptrReadU8{bufA, 0}, 202, "ffi: ptrReadU8 offset 0"};
+  assertEqInt{ptrReadU8{bufA, 1}, 254, "ffi: ptrReadU8 offset 1"};
+  assertEqInt{ptrReadI32{bufA, 4}, -123456, "ffi: ptrReadI32 offset 4"};
+  assertEqInt{ptrReadI64{bufA, 8}, 9876543210123, "ffi: ptrReadI64 offset 8"};
+  assertApprox{ptrReadF64{bufA, 16}, 3.14159265, 0.0000001, "ffi: ptrReadF64 offset 16"};
+  ptrCopy{bufB, bufA, 32};
+  assertEqInt{ptrReadI64{bufB, 8}, 9876543210123, "ffi: ptrCopy transfers raw struct bytes"};
+  assertApprox{ptrReadF64{bufB, 16}, 3.14159265, 0.0000001, "ffi: ptrCopy preserves float64"};
+  ptrFree{bufA};
+  ptrFree{bufB};
+
+  // Hardware /dev/null + POSIX fd read/write/seek
+  nullFd := fdOpen{"/dev/null", 1, 0};
+  assertTrue{nullFd >= 0, "ffi: fdOpen opens /dev/null"};
+  assertEqInt{fdWrite{nullFd, "hw-bytes"}, 8, "ffi: fdWrite to /dev/null returns byte count"};
+  fdClose{nullFd};
+
+  fdFile := pathJoin{tmp, strConcat{"dk_fd_test_", intToStr{pid{}}}};
+  // flags: 2 (RDWR) | 4 (CREAT) | 8 (TRUNC) = 14
+  rwFd := fdOpen{fdFile, 14, 420};
+  assertTrue{rwFd >= 0, "ffi: fdOpen creates RDWR file descriptor"};
+  assertEqInt{fdWrite{rwFd, "ABCDEFGH"}, 8, "ffi: fdWrite writes 8 bytes"};
+  assertEqInt{fdSeek{rwFd, 2, 0}, 2, "ffi: fdSeek SEEK_SET to offset 2"};
+  assertEqStr{fdRead{rwFd, 4}, "CDEF", "ffi: fdRead reads 4 bytes from offset 2"};
+  fdClose{rwFd};
+  removeFile{fdFile};
+
+  println{"=== 4. Native GUI & 2D Software Framebuffer ==="};
+  win := guiCreateWindow{"DeduKt GUI Test", 64, 48};
+  assertTrue{win > 0, "gui: guiCreateWindow returns valid handle"};
+  assertEqBool{guiIsOpen{win}, true, "gui: window is open"};
+  assertTrue{strLen{guiBackend{win}} > 0, "gui: guiBackend reports active backend"};
+
+  guiClear{win, 1052688}; // 0x101010
+  assertEqInt{guiGetPixel{win, 0, 0}, 1052688, "gui: guiClear fills framebuffer"};
+  guiSetPixel{win, 5, 6, 16711680}; // 0xFF0000
+  assertEqInt{guiGetPixel{win, 5, 6}, 16711680, "gui: guiSetPixel/guiGetPixel exact RGB"};
+  assertEqInt{guiGetPixel{win, -1, 0}, 0, "gui: guiGetPixel out-of-bounds safe"};
+
+  guiFillRect{win, 10, 10, 8, 6, 65280}; // 0x00FF00
+  assertEqInt{guiGetPixel{win, 14, 13}, 65280, "gui: guiFillRect interior pixel"};
+  assertEqInt{guiGetPixel{win, 9, 10}, 1052688, "gui: guiFillRect exterior untouched"};
+
+  guiDrawLine{win, 0, 0, 10, 0, 255}; // 0x0000FF
+  assertEqInt{guiGetPixel{win, 5, 0}, 255, "gui: guiDrawLine draws horizontal midpoint"};
+
+  guiDrawCircle{win, 32, 24, 10, 16776960}; // 0xFFFF00
+  assertEqInt{guiGetPixel{win, 42, 24}, 16776960, "gui: guiDrawCircle draws perimeter point"};
+
+  guiPresent{win};
+  assertEqInt{guiPollEvent{win}, 0, "gui: guiPollEvent returns 0 when idle"};
+
+  ppmPath := pathJoin{tmp, strConcat{"dk_gui_", strConcat{intToStr{pid{}}, ".ppm"}}};
+  assertEqBool{guiSavePpm{win, ppmPath}, true, "gui: guiSavePpm exports binary P6 PPM"};
+  // Header "P6\n64 48\n255\n" is 13 bytes + 64*48*3 (9216) = 9229 bytes
+  assertEqInt{fileSize{ppmPath}, 9229, "gui: exported PPM has exact P6 byte size"};
+  removeFile{ppmPath};
+  guiDestroyWindow{win};
+  assertEqBool{guiIsOpen{win}, false, "gui: window closed after guiDestroyWindow"};
+
+  println{"=== 5. Expanded OS Concurrency (RwLock, CondVar, Barrier) ==="};
+  rw := rwlockNew{10};
+  assertEqInt{rwlockRead{rw}, 10, "sync: rwlockNew/rwlockRead initial value"};
+  rwlockWrite{rw, 77};
+  r1 := taskSpawn{() -> Int := { return rwlockRead{rw}; }};
+  r2 := taskSpawn{() -> Int := { return rwlockRead{rw}; }};
+  assertEqInt{taskAwait{r1} + taskAwait{r2}, 154, "sync: concurrent rwlock readers see written value"};
+  rwlockFree{rw};
+
+  cv := condNew{};
+  cvWaiter := taskSpawn{() -> Int := { return condWaitFlag{cv}; }};
+  sleepMs{10};
+  condSignal{cv};
+  assertTrue{taskAwait{cvWaiter} >= 1, "sync: condSignal wakes condWaitFlag waiter"};
+  condFree{cv};
+
+  bar := barrierNew{3};
+  b1 := taskSpawn{() -> Int := { return barrierWait{bar}; }};
+  b2 := taskSpawn{() -> Int := { return barrierWait{bar}; }};
+  b0 := barrierWait{bar};
+  serialSum := b0 + taskAwait{b1} + taskAwait{b2};
+  assertEqInt{serialSum, 1, "sync: barrierWait synchronizes 3 threads with exactly 1 serial leader"};
+  barrierFree{bar};
+
+  rc := testSummary{};
+  if (rc != 0) { exitProcess{rc}; };
+}

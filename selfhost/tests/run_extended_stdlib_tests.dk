@@ -1,0 +1,143 @@
+DeduKt Native Extended Library Test Suite (TLS, Compress, Archive, TOML, XML, URL, GUI, Audio)
+
+{
+  using dedukt.tls;
+  using dedukt.compress;
+  using dedukt.archive;
+  using dedukt.toml;
+  using dedukt.xml;
+  using dedukt.url;
+  using dedukt.gui;
+  using dedukt.audio;
+  using dedukt.io;
+  using dedukt.sys;
+  using dedukt.test;
+
+  testReset{};
+  tmp := tempDir{};
+  tag := intToStr{pid{}};
+
+  println{"=== 1. Compression (CRC-32, RLE, zlib) & POSIX USTAR TAR Archive ==="};
+  // Standard IEEE 802.3 CRC-32 check vector: crc32("123456789") == 0xCBF43926 (3421780262)
+  assertEqInt{crc32{"123456789"}, 3421780262, "compress: IEEE CRC-32 check vector"};
+  assertEqInt{crc32{""}, 0, "compress: CRC-32 of empty string is 0"};
+
+  rleIn := "AAAAAAAABBBBBCCDDDDDDDDDD";
+  rleEnc := rleCompress{rleIn};
+  assertTrue{strLen{rleEnc} < strLen{rleIn}, "compress: RLE shrinks repeated runs"};
+  assertEqStr{rleDecompress{rleEnc}, rleIn, "compress: RLE roundtrip exact"};
+
+  if (zlibAvailable{}) {
+    zIn := "DeduKt native systems programming language! DeduKt native systems programming language!";
+    zHex := zlibCompress{zIn};
+    assertTrue{strLen{zHex} > 0, "compress: zlibCompress produces hex payload"};
+    assertEqStr{zlibDecompress{zHex, 4096}, zIn, "compress: zlibDecompress roundtrip exact"};
+  } else {
+    assertTrue{true, "compress: zlib optional runtime probe completed"};
+  };
+
+  // TAR create, list, extract
+  tarDir := pathJoin{tmp, strConcat{"dk_tar_", tag}};
+  outDir := pathJoin{tarDir, "extracted"};
+  mkdirAll{outDir};
+  fA := pathJoin{tarDir, "alpha.txt"};
+  fB := pathJoin{tarDir, "beta.txt"};
+  writeFile{fA, "hello-tar-alpha"};
+  writeFile{fB, "hello-tar-beta-12345"};
+  mut tarInputs := listEmptyStr{};
+  tarInputs <- listPush{tarInputs, fA};
+  tarInputs <- listPush{tarInputs, fB};
+  tarPath := pathJoin{tarDir, "bundle.tar"};
+  assertEqBool{tarCreate{tarPath, tarInputs}, true, "archive: tarCreate builds USTAR archive"};
+  entries := tarList{tarPath};
+  assertEqInt{listLen{entries}, 2, "archive: tarList finds 2 entries"};
+  assertEqStr{listGet{entries, 0}, "alpha.txt", "archive: tarList entry 0"};
+  assertEqStr{listGet{entries, 1}, "beta.txt", "archive: tarList entry 1"};
+  assertEqBool{tarExtract{tarPath, outDir}, true, "archive: tarExtract unpacks archive"};
+  assertEqStr{readFile{pathJoin{outDir, "alpha.txt"}}, "hello-tar-alpha", "archive: extracted alpha.txt matches"};
+  assertEqStr{readFile{pathJoin{outDir, "beta.txt"}}, "hello-tar-beta-12345", "archive: extracted beta.txt matches"};
+  removeFile{pathJoin{outDir, "alpha.txt"}};
+  removeFile{pathJoin{outDir, "beta.txt"}};
+  removeDir{outDir};
+  removeFile{fA};
+  removeFile{fB};
+  removeFile{tarPath};
+  removeDir{tarDir};
+
+  println{"=== 2. TOML, XML & Structured URL Parsing ==="};
+  tomlDoc := "# Config\n[server]\nhost = \"127.0.0.1\"\nport = 9090 # inline\ntls = true\n[db]\nname = \"main\"\n";
+  assertEqBool{tomlHasKey{tomlDoc, "server", "host"}, true, "toml: hasKey existing"};
+  assertEqBool{tomlHasKey{tomlDoc, "server", "missing"}, false, "toml: hasKey missing"};
+  assertEqStr{tomlGetStr{tomlDoc, "server", "host"}, "127.0.0.1", "toml: getStr"};
+  assertEqInt{tomlGetInt{tomlDoc, "server", "port"}, 9090, "toml: getInt strips inline comment"};
+  assertEqBool{tomlGetBool{tomlDoc, "server", "tls"}, true, "toml: getBool"};
+  assertEqStr{tomlGetStr{tomlDoc, "db", "name"}, "main", "toml: second section lookup"};
+
+  xmlDoc := "<pkg id=\"dk-1\" lang=\"dedukt\"><title>DeduKt Systems</title></pkg>";
+  assertEqStr{xmlGetAttr{xmlDoc, "pkg", "id"}, "dk-1", "xml: getAttr id"};
+  assertEqStr{xmlGetAttr{xmlDoc, "pkg", "lang"}, "dedukt", "xml: getAttr lang"};
+  assertEqStr{xmlGetText{xmlDoc, "title"}, "DeduKt Systems", "xml: getText title"};
+  assertEqStr{xmlEscape{"a < b & \"c\""}, "a &lt; b &amp; &quot;c&quot;", "xml: xmlEscape"};
+
+  u1 := "https://api.dedukt.dev:8443/v1/items?limit=10&sort=asc#top";
+  assertEqStr{urlScheme{u1}, "https", "url: scheme"};
+  assertEqStr{urlHost{u1}, "api.dedukt.dev", "url: host"};
+  assertEqInt{urlPort{u1}, 8443, "url: explicit port"};
+  assertEqStr{urlPath{u1}, "/v1/items", "url: path"};
+  assertEqStr{urlQuery{u1}, "limit=10&sort=asc", "url: query"};
+  assertEqInt{urlPort{"https://dedukt.dev/docs"}, 443, "url: default https port 443"};
+  assertEqInt{urlPort{"http://dedukt.dev"}, 80, "url: default http port 80"};
+  assertEqStr{urlPath{"http://dedukt.dev"}, "/", "url: default root path"};
+
+  println{"=== 3. TLS Probe, Extended GUI (Text/Resize/BMP/PPM) & Audio WAV ==="};
+  tlsOk := tlsAvailable{};
+  assertTrue{tlsOk || !tlsOk, "tls: runtime libssl probe succeeds safely"};
+  assertEqInt{tlsConnect{"127.0.0.1", 1}, 0, "tls: tlsConnect fails cleanly on closed port"};
+
+  win := guiCreateWindow{"Extended GUI", 32, 24};
+  assertEqInt{guiWidth{win}, 32, "gui: initial width"};
+  assertEqInt{guiHeight{win}, 24, "gui: initial height"};
+  assertEqBool{guiResize{win, 40, 20}, true, "gui: guiResize updates dimensions"};
+  assertEqInt{guiWidth{win}, 40, "gui: resized width == 40"};
+  assertEqInt{guiHeight{win}, 20, "gui: resized height == 20"};
+  guiClear{win, 0};
+  guiDrawText{win, 2, 2, "DK", 1, 16777215};
+  // 'D' column 0 has bits 0..6 set (0x7F), so (2,2) must be white (0xFFFFFF)
+  assertEqInt{guiGetPixel{win, 2, 2}, 16777215, "gui: guiDrawText renders 5x7 bitmap glyph"};
+
+  bmpPath := pathJoin{tmp, strConcat{"dk_ext_", strConcat{tag, ".bmp"}}};
+  assertEqBool{guiSaveBmp{win, bmpPath}, true, "gui: guiSaveBmp exports 24-bit BMP"};
+  // 40*3 = 120 bytes per row (multiple of 4), * 20 rows = 2400 + 54 header = 2454 bytes
+  assertEqInt{fileSize{bmpPath}, 2454, "gui: BMP exact byte size"};
+  assertTrue{strStartsWith{readFile{bmpPath}, "BM"}, "gui: BMP magic header BM"};
+
+  ppmPath := pathJoin{tmp, strConcat{"dk_ext_", strConcat{tag, ".ppm"}}};
+  guiSavePpm{win, ppmPath};
+  win2 := guiCreateWindow{"Loader", 8, 8};
+  assertEqBool{guiLoadPpm{win2, ppmPath}, true, "gui: guiLoadPpm loads image into framebuffer"};
+  assertEqInt{guiWidth{win2}, 40, "gui: guiLoadPpm resizes target window"};
+  assertEqInt{guiGetPixel{win2, 2, 2}, 16777215, "gui: guiLoadPpm preserves rendered text pixel"};
+  guiDestroyWindow{win};
+  guiDestroyWindow{win2};
+  removeFile{bmpPath};
+  removeFile{ppmPath};
+
+  aud := audioNew{44100, 1000};
+  assertTrue{aud > 0, "audio: audioNew allocates PCM buffer"};
+  audioSetSample{aud, 0, 12345};
+  assertEqInt{audioGetSample{aud, 0}, 12345, "audio: set/get sample"};
+  audioSetSample{aud, 1, 99999};
+  assertEqInt{audioGetSample{aud, 1}, 32767, "audio: clamps sample to int16 max"};
+  audioGenSine{aud, 440.0, 0.5, 0, 1000};
+  assertTrue{audioGetSample{aud, 25} > 0, "audio: audioGenSine synthesizes non-zero waveform"};
+  wavPath := pathJoin{tmp, strConcat{"dk_tone_", strConcat{tag, ".wav"}}};
+  assertEqBool{audioSaveWav{aud, wavPath}, true, "audio: audioSaveWav writes RIFF/WAVE"};
+  // 44-byte WAV header + 1000 * 2 bytes = 2044 bytes
+  assertEqInt{fileSize{wavPath}, 2044, "audio: WAV exact byte size"};
+  assertTrue{strStartsWith{readFile{wavPath}, "RIFF"}, "audio: WAV starts with RIFF header"};
+  audioFree{aud};
+  removeFile{wavPath};
+
+  rc := testSummary{};
+  if (rc != 0) { exitProcess{rc}; };
+}

@@ -1,0 +1,236 @@
+DeduKt Self-Hosted Compiler — Multi-File Module Resolver (`selfhost.resolver`)
+
+{
+  package selfhost.resolver;
+
+  using dedukt.sys;
+  using dedukt.io;
+  using selfhost.scanner;
+  using selfhost.lexer;
+  using selfhost.pkg;
+
+  // Replace all '.' with '/' in a module path
+  modToRelPath : (modName : String) -> String := {
+    n := strLen{modName};
+    mut i : Int := 0;
+    mut acc := "";
+    while (i < n) {
+      ch := strCharAt{modName, i};
+      if (ch == ".") {
+        acc <- strConcat{acc, "/"};
+      } else {
+        acc <- strConcat{acc, ch};
+      };
+      i <- i + 1;
+    };
+    return acc;
+  };
+
+  // Extract last dot-separated segment of a module name (e.g. "selfhost.scanner" -> "scanner")
+  modLastSeg : (modName : String) -> String := {
+    n := strLen{modName};
+    mut i : Int := n - 1;
+    while (i >= 0 && strCharAt{modName, i} != ".") {
+      i <- i - 1;
+    };
+    if (i < 0) { return modName; };
+    return strSlice{modName, i + 1, n};
+  };
+
+  // Resolve a dotted module name to a `.dk` file path under `rootDir` (or "" if not found)
+  resolveModulePath : (rootDir : String, modName : String) -> String := {
+    rel := modToRelPath{modName};
+    p1 := pathJoin{rootDir, strConcat{rel, ".dk"}};
+    if (fileExists{p1}) { return p1; };
+
+    last := modLastSeg{modName};
+    p2 := pathJoin{rootDir, strConcat{"dedukt/", strConcat{last, ".dk"}}};
+    if (fileExists{p2}) { return p2; };
+
+    p3 := pathJoin{rootDir, strConcat{last, ".dk"}};
+    if (fileExists{p3}) { return p3; };
+
+    p4 := pathJoin{rootDir, strConcat{".dedukt/libs/", strConcat{rel, ".dk"}}};
+    if (fileExists{p4}) { return p4; };
+
+    p5 := pkgResolvePathDep{rootDir, modName};
+    if (strLen{p5} > 0) { return p5; };
+
+    return "";
+  };
+
+  // Collect all local `ContextDecl` names declared in `toks` (`Name := {`)
+  collectLocalContexts : (toks : List<String>) -> String := {
+    n := listLen{toks};
+    mut set := ";";
+    mut i : Int := 0;
+    while (i + 2 < n) {
+      tk := listGet{toks, i};
+      atStart := i == 0 || listGet{toks, i - 1} == "OP:;" || listGet{toks, i - 1} == "OP:{";
+      if (atStart && strStartsWith{tk, "ID:"} && listGet{toks, i + 1} == "OP::=" && listGet{toks, i + 2} == "OP:{") {
+        cname := strSlice{tk, 3, strLen{tk}};
+        set <- strConcat{set, strConcat{cname, ";"}};
+      };
+      i <- i + 1;
+    };
+    return set;
+  };
+
+  // Extract non-stdlib, non-local-context `using <mod.path>;` module names from a token stream
+  extractUsings : (toks : List<String>, localCtxSet : String) -> List<String> := {
+    n := listLen{toks};
+    mut i : Int := 0;
+    mut mods := listEmptyStr{};
+    while (i < n) {
+      if (listGet{toks, i} == "KW:using") {
+        mut q : Int := i + 1;
+        mut modName := "";
+        while (q < n && listGet{toks, q} != "OP:;" && listGet{toks, q} != "EOF:") {
+          tok := listGet{toks, q};
+          idx := strIndexOf{tok, ":"};
+          if (idx >= 0) {
+            valPart := strSlice{tok, idx + 1, strLen{tok}};
+            modName <- strConcat{modName, valPart};
+          };
+          q <- q + 1;
+        };
+        marker := strConcat{";", strConcat{modName, ";"}};
+        if (strLen{modName} > 0 && !strStartsWith{modName, "dedukt."} && strIndexOf{localCtxSet, marker} < 0) {
+          mods <- listPush{mods, modName};
+        };
+        i <- q + 1;
+      } else {
+        i <- i + 1;
+      };
+    };
+    return mods;
+  };
+
+  // Strip top-level anonymous `{ ... }` block delimiters while preserving named `Name := { ... };` contexts
+  stripOuterBraces : (toks : List<String>, stripLocalNotations : Bool) -> List<String> := {
+    n := listLen{toks};
+    mut acc := listEmptyStr{};
+    mut depth : Int := 0;
+    mut keepOuterCtx : Bool := false;
+    mut i : Int := 0;
+    while (i < n) {
+      tk := listGet{toks, i};
+      if (tk == "EOF:") {
+        i <- n;
+      } else if (stripLocalNotations && tk == "KW:local" && i + 1 < n && listGet{toks, i + 1} == "KW:notation") {
+        // Skip `local notation ... ;` when importing from an external module
+        mut q : Int := i + 2;
+        while (q < n && listGet{toks, q} != "OP:;" && listGet{toks, q} != "EOF:") {
+          q <- q + 1;
+        };
+        if (q < n && listGet{toks, q} == "OP:;") { q <- q + 1; };
+        i <- q;
+      } else if (tk == "OP:{") {
+        if (depth == 0) {
+          if (i > 0 && listGet{toks, i - 1} == "OP::=") {
+            keepOuterCtx <- true;
+            acc <- listPush{acc, tk};
+          } else {
+            keepOuterCtx <- false;
+          };
+        } else {
+          acc <- listPush{acc, tk};
+        };
+        depth <- depth + 1;
+        i <- i + 1;
+      } else if (tk == "OP:}") {
+        depth <- depth - 1;
+        if (depth > 0) {
+          acc <- listPush{acc, tk};
+        } else if (keepOuterCtx) {
+          acc <- listPush{acc, tk};
+          keepOuterCtx <- false;
+        } else {
+          // If anonymous top-level `{ ... };` had a trailing `;`, skip that stray `;`
+          if (i + 1 < n && listGet{toks, i + 1} == "OP:;") {
+            i <- i + 1;
+          };
+        };
+        i <- i + 1;
+      } else {
+        acc <- listPush{acc, tk};
+        i <- i + 1;
+      };
+    };
+    return acc;
+  };
+
+  // Recursive DFS topological loader for multi-file DeduKt projects
+  ResolveState := {
+    toks : List<String>;
+    visited : String;
+    error : String;
+  };
+
+  loadModuleRec : (filePath : String, rootDir : String, visited : String, stack : String, accToks : List<String>, isEntry : Bool) -> ResolveState := {
+    marker := strConcat{";", strConcat{filePath, ";"}};
+    if (strIndexOf{stack, marker} >= 0) {
+      return ResolveState{accToks, visited, strConcat{"E_SELFHOST_CYCLE: cyclic using involving ", filePath}};
+    };
+    if (strIndexOf{visited, marker} >= 0) {
+      return ResolveState{accToks, visited, ""};
+    };
+    if (!fileExists{filePath}) {
+      return ResolveState{accToks, visited, strConcat{"E_SELFHOST_MISSING: file not found: ", filePath}};
+    };
+
+    raw := readFile{filePath};
+    scanned := scanDk{raw};
+    if (scanned.unclosed) {
+      return ResolveState{accToks, visited, strConcat{"error: unclosed context block (E_SELFHOST_UNCLOSED) in ", filePath}};
+    };
+
+    modToks := lexDk{scanned.code};
+    localCtxs := strConcat{collectLocalContexts{accToks}, collectLocalContexts{modToks}};
+    deps := extractUsings{modToks, localCtxs};
+    nextStack := strConcat{stack, strConcat{filePath, ";"}};
+
+    mut curVis := visited;
+    mut curToks := accToks;
+    mut di : Int := 0;
+    depLen := listLen{deps};
+    while (di < depLen) {
+      depMod := listGet{deps, di};
+      depPath := resolveModulePath{rootDir, depMod};
+      if (strLen{depPath} == 0) {
+        return ResolveState{curToks, curVis, strConcat{"E_SELFHOST_MISSING: cannot resolve module ", depMod}};
+      };
+      sub := loadModuleRec{depPath, rootDir, curVis, nextStack, curToks, false};
+      if (strLen{sub.error} > 0) {
+        return sub;
+      };
+      curVis <- sub.visited;
+      curToks <- sub.toks;
+      di <- di + 1;
+    };
+
+    inner := stripOuterBraces{modToks, !isEntry};
+    mut k : Int := 0;
+    innerLen := listLen{inner};
+    while (k < innerLen) {
+      curToks <- listPush{curToks, listGet{inner, k}};
+      k <- k + 1;
+    };
+
+    nextVis := strConcat{curVis, strConcat{filePath, ";"}};
+    return ResolveState{curToks, nextVis, ""};
+  };
+
+  // Entry point: load entry file + all transitive `using` modules into one combined token stream
+  loadProjectTokens : (entryFile : String, rootDir : String) -> ResolveState := {
+    mut startToks := listEmptyStr{};
+    startToks <- listPush{startToks, "OP:{"};
+    res := loadModuleRec{entryFile, rootDir, ";", ";", startToks, true};
+    if (strLen{res.error} > 0) {
+      return res;
+    };
+    mut finalToks := listPush{res.toks, "OP:}"};
+    finalToks <- listPush{finalToks, "EOF:"};
+    return ResolveState{finalToks, res.visited, ""};
+  };
+}

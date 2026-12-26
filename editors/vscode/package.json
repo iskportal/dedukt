@@ -1,0 +1,92 @@
+{
+  "name": "dedukt-vscode",
+  "displayName": "DeduKt Language Support",
+  "description": "Syntax highlighting and full LSP 3.17 Language Server integration for DeduKt (.dk) mathematical & literate programming files.",
+  "version": "0.9.6",
+  "publisher": "dedukt-lang",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Programming Languages"
+  ],
+  "activationEvents": [
+    "onLanguage:dedukt",
+    "workspaceContains:**/*.dk",
+    "workspaceContains:dedukt.deps"
+  ],
+  "main": "./out/extension.js",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "watch": "tsc -watch -p tsconfig.json"
+  },
+  "dependencies": {
+    "vscode-languageclient": "^9.0.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/vscode": "^1.85.0",
+    "typescript": "^5.7.3"
+  },
+  "contributes": {
+    "languages": [
+      {
+        "id": "dedukt",
+        "aliases": [
+          "DeduKt",
+          "dedukt"
+        ],
+        "extensions": [
+          ".dk"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "dedukt",
+        "scopeName": "source.dedukt",
+        "path": "./syntaxes/dedukt.tmLanguage.json"
+      }
+    ],
+    "commands": [
+      {
+        "command": "dedukt.restartServer",
+        "title": "DeduKt: Restart Language Server"
+      },
+      {
+        "command": "dedukt.inspectSymbol",
+        "title": "DeduKt: Inspect Symbol"
+      },
+      {
+        "command": "dedukt.showProofStatus",
+        "title": "DeduKt: Show DeduKt-CIC Proof Status"
+      }
+    ],
+    "configuration": {
+      "title": "DeduKt",
+      "properties": {
+        "dedukt.serverPath": {
+          "type": "string",
+          "default": "dedukt lsp",
+          "description": "Command used to launch the DeduKt Language Server over stdio (e.g., `dedukt lsp`, `dkc-lsp`, or `npm run lsp`)."
+        },
+        "dedukt.proofMode": {
+          "type": "boolean",
+          "default": false,
+          "description": "Enable live DeduKt-CIC proof-kernel verification in the DeduKt Language Server."
+        },
+        "dedukt.comptime": {
+          "type": "boolean",
+          "default": false,
+          "description": "Enable compile-time notation inspection (`op?`/`op??`) in the DeduKt Language Server."
+        },
+        "dedukt.debounceMs": {
+          "type": "number",
+          "default": 50,
+          "description": "Debounce interval in milliseconds for live diagnostic checks during editing."
+        }
+      }
+    }
+  }
+}

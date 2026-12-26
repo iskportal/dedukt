@@ -1,0 +1,190 @@
+DeduKt Self-Hosted Compiler — Lexer (`selfhost.lexer`)
+
+{
+  package selfhost.lexer;
+
+  isSpace : (ch : String) -> Bool := {
+    ch == " " || ch == "\t" || ch == "\n" || ch == "\r";
+  };
+
+  isDigit : (ch : String) -> Bool := {
+    ch == "0" || ch == "1" || ch == "2" || ch == "3" || ch == "4" ||
+    ch == "5" || ch == "6" || ch == "7" || ch == "8" || ch == "9";
+  };
+
+  isHexDigit : (ch : String) -> Bool := {
+    strLen{ch} == 1 && strIndexOf{"0123456789abcdefABCDEF", ch} >= 0;
+  };
+
+  isAlpha : (ch : String) -> Bool := {
+    strIndexOf{"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_", ch} >= 0 && strLen{ch} == 1;
+  };
+
+  isIdentPart : (ch : String) -> Bool := {
+    isAlpha{ch} || isDigit{ch};
+  };
+
+  classifyWord : (w : String) -> String := {
+    if (w == "if" || w == "else" || w == "while" || w == "for" || w == "in" ||
+        w == "break" || w == "continue" || w == "return" || w == "extern" ||
+        w == "mut" || w == "true" || w == "false" || w == "package" ||
+        w == "using" || w == "sealed" || w == "when" || w == "theorem" ||
+        w == "axiom" || w == "notation" || w == "local") {
+      return strConcat{"KW:", w};
+    };
+    return strConcat{"ID:", w};
+  };
+
+  // Match known 3-byte UTF-8 math/notation operators
+  matchUtf8Op3 : (s : String) -> Bool := {
+    s == "‖" || s == "⟨" || s == "⟩" || s == "⊕" || s == "⊗" || s == "⊙" ||
+    s == "≤" || s == "≥" || s == "≠" || s == "∂" || s == "∇" || s == "∑" ||
+    s == "∏" || s == "∫" || s == "√" || s == "⋅" || s == "∘";
+  };
+
+  // Match known 2-byte UTF-8 math/notation operators
+  matchUtf8Op2 : (s : String) -> Bool := {
+    s == "×" || s == "·" || s == "÷" || s == "±" || s == "¬";
+  };
+
+  lexDk : (src : String) -> List<String> := {
+    n := strLen{src};
+    mut i : Int := 0;
+    mut toks := listEmptyStr{};
+
+    while (i < n) {
+      ch := strCharAt{src, i};
+      if (isSpace{ch}) {
+        i <- i + 1;
+      } else if (ch == "/" && i + 1 < n && strCharAt{src, i + 1} == "/") {
+        i <- i + 2;
+        while (i < n && strCharAt{src, i} != "\n") {
+          i <- i + 1;
+        };
+      } else if (ch == "/" && i + 1 < n && strCharAt{src, i + 1} == "*") {
+        // Nested block comments `/* /* ... */ */`
+        mut cdepth : Int := 1;
+        i <- i + 2;
+        while (i < n && cdepth > 0) {
+          if (i + 1 < n && strCharAt{src, i} == "/" && strCharAt{src, i + 1} == "*") {
+            cdepth <- cdepth + 1;
+            i <- i + 2;
+          } else if (i + 1 < n && strCharAt{src, i} == "*" && strCharAt{src, i + 1} == "/") {
+            cdepth <- cdepth - 1;
+            i <- i + 2;
+          } else {
+            i <- i + 1;
+          };
+        };
+      } else if (ch == "\"") {
+        mut s := "";
+        i <- i + 1;
+        while (i < n && strCharAt{src, i} != "\"") {
+          c := strCharAt{src, i};
+          if (c == "\\" && i + 1 < n) {
+            i <- i + 1;
+            s <- strConcat{s, strConcat{"\\", strCharAt{src, i}}};
+            i <- i + 1;
+          } else {
+            s <- strConcat{s, c};
+            i <- i + 1;
+          };
+        };
+        if (i < n) {
+          i <- i + 1;
+        };
+        toks <- listPush{toks, strConcat{"STR:", s}};
+      } else if (ch == "0" && i + 1 < n && (strCharAt{src, i + 1} == "x" || strCharAt{src, i + 1} == "X")) {
+        // Hexadecimal integer literal `0xff`
+        mut hex := "0x";
+        i <- i + 2;
+        while (i < n && isHexDigit{strCharAt{src, i}}) {
+          hex <- strConcat{hex, strCharAt{src, i}};
+          i <- i + 1;
+        };
+        toks <- listPush{toks, strConcat{"INT:", hex}};
+      } else if (isDigit{ch}) {
+        mut num := "";
+        mut isFloat : Bool := false;
+        while (i < n && (isDigit{strCharAt{src, i}} ||
+               (strCharAt{src, i} == "." && !isFloat && i + 1 < n && isDigit{strCharAt{src, i + 1}}))) {
+          c := strCharAt{src, i};
+          if (c == ".") {
+            isFloat <- true;
+          };
+          num <- strConcat{num, c};
+          i <- i + 1;
+        };
+        // Scientific notation exponent `e-6`, `E+23`, `e5`
+        if (i < n && (strCharAt{src, i} == "e" || strCharAt{src, i} == "E")) {
+          mut ePos : Int := i + 1;
+          mut expStr := strCharAt{src, i};
+          if (ePos < n && (strCharAt{src, ePos} == "+" || strCharAt{src, ePos} == "-")) {
+            expStr <- strConcat{expStr, strCharAt{src, ePos}};
+            ePos <- ePos + 1;
+          };
+          if (ePos < n && isDigit{strCharAt{src, ePos}}) {
+            isFloat <- true;
+            num <- strConcat{num, expStr};
+            i <- ePos;
+            while (i < n && isDigit{strCharAt{src, i}}) {
+              num <- strConcat{num, strCharAt{src, i}};
+              i <- i + 1;
+            };
+          };
+        };
+        if (isFloat) {
+          toks <- listPush{toks, strConcat{"FLT:", num}};
+        } else {
+          toks <- listPush{toks, strConcat{"INT:", num}};
+        };
+      } else if (isAlpha{ch} && !(ch == "_" && i + 1 < n && strCharAt{src, i + 1} == "{")) {
+        mut word := "";
+        while (i < n && isIdentPart{strCharAt{src, i}} && !(strCharAt{src, i} == "_" && i + 1 < n && strCharAt{src, i + 1} == "{")) {
+          word <- strConcat{word, strCharAt{src, i}};
+          i <- i + 1;
+        };
+        toks <- listPush{toks, classifyWord{word}};
+      } else {
+        // Multi-byte UTF-8 math operators first
+        mut matchedUtf8 : Bool := false;
+        if (i + 3 <= n) {
+          u3 := strSlice{src, i, i + 3};
+          if (matchUtf8Op3{u3}) {
+            toks <- listPush{toks, strConcat{"OP:", u3}};
+            i <- i + 3;
+            matchedUtf8 <- true;
+          };
+        };
+        if (!matchedUtf8 && i + 2 <= n) {
+          u2 := strSlice{src, i, i + 2};
+          if (matchUtf8Op2{u2}) {
+            toks <- listPush{toks, strConcat{"OP:", u2}};
+            i <- i + 2;
+            matchedUtf8 <- true;
+          };
+        };
+        if (!matchedUtf8) {
+          // Two-character ASCII operators
+          mut two := "";
+          if (i + 1 < n) {
+            two <- strConcat{ch, strCharAt{src, i + 1}};
+          };
+          if (two == ":=" || two == "<-" || two == "->" || two == "==" ||
+              two == "!=" || two == "<=" || two == ">=" || two == "&&" || two == "||" ||
+              two == "<<" || two == ">>" || two == ".." ||
+              two == "+=" || two == "-=" || two == "*=" || two == "/=") {
+            toks <- listPush{toks, strConcat{"OP:", two}};
+            i <- i + 2;
+          } else {
+            toks <- listPush{toks, strConcat{"OP:", ch}};
+            i <- i + 1;
+          };
+        };
+      };
+    };
+
+    toks <- listPush{toks, "EOF:"};
+    return toks;
+  };
+}

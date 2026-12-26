@@ -1,0 +1,8 @@
+DeduKt Data Library — dedukt.random (OS Cryptographic Randomness via /dev/urandom)
+
+{
+  package dedukt.random;
+
+  secureRandomBytes : (nBytes : Int) -> String := { secureRandomBytes{nBytes}; };
+  secureRandomInt : () -> Int := { secureRandomInt{}; };
+}

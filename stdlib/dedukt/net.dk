@@ -1,0 +1,24 @@
+DeduKt Standard Library — dedukt.net (POSIX TCP/UDP Sockets, DNS & HTTP/1.1)
+
+{
+  package dedukt.net;
+
+  // TCP Client & Server
+  tcpListen : (host : String, port : Int) -> Int := { tcpListen{host, port}; };
+  tcpLocalPort : (fd : Int) -> Int := { tcpLocalPort{fd}; };
+  tcpAccept : (serverFd : Int) -> Int := { tcpAccept{serverFd}; };
+  tcpConnect : (host : String, port : Int) -> Int := { tcpConnect{host, port}; };
+  tcpSend : (fd : Int, data : String) -> Int := { tcpSend{fd, data}; };
+  tcpRecv : (fd : Int, maxBytes : Int) -> String := { tcpRecv{fd, maxBytes}; };
+  tcpClose : (fd : Int) -> Unit := { tcpClose{fd}; };
+
+  // UDP Datagrams
+  udpBind : (host : String, port : Int) -> Int := { udpBind{host, port}; };
+  udpSendTo : (fd : Int, host : String, port : Int, data : String) -> Int := { udpSendTo{fd, host, port, data}; };
+  udpRecv : (fd : Int, maxBytes : Int) -> String := { udpRecv{fd, maxBytes}; };
+  udpClose : (fd : Int) -> Unit := { udpClose{fd}; };
+
+  // DNS & HTTP/1.1
+  dnsResolve : (hostname : String) -> String := { dnsResolve{hostname}; };
+  httpGet : (host : String, port : Int, path : String) -> String := { httpGet{host, port, path}; };
+}

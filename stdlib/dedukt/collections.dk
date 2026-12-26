@@ -1,0 +1,42 @@
+DeduKt Core Library — dedukt.collections (HashMap, HashSet, Deque/Stack/Queue)
+
+{
+  package dedukt.collections;
+
+  // HashMap<String, String>
+  mapStrNew : () -> Int := { mapStrNew{}; };
+  mapStrSet : (m : Int, key : String, val : String) -> Unit := { mapStrSet{m, key, val}; };
+  mapStrGet : (m : Int, key : String) -> String := { mapStrGet{m, key}; };
+  mapStrHas : (m : Int, key : String) -> Bool := { mapStrHas{m, key}; };
+  mapStrRemove : (m : Int, key : String) -> Bool := { mapStrRemove{m, key}; };
+  mapStrLen : (m : Int) -> Int := { mapStrLen{m}; };
+  mapStrKeys : (m : Int) -> List<String> := { mapStrKeys{m}; };
+  mapStrFree : (m : Int) -> Unit := { mapStrFree{m}; };
+
+  // HashMap<String, Int>
+  mapIntNew : () -> Int := { mapIntNew{}; };
+  mapIntSet : (m : Int, key : String, val : Int) -> Unit := { mapIntSet{m, key, val}; };
+  mapIntGet : (m : Int, key : String) -> Int := { mapIntGet{m, key}; };
+  mapIntHas : (m : Int, key : String) -> Bool := { mapIntHas{m, key}; };
+  mapIntRemove : (m : Int, key : String) -> Bool := { mapIntRemove{m, key}; };
+  mapIntLen : (m : Int) -> Int := { mapIntLen{m}; };
+  mapIntKeys : (m : Int) -> List<String> := { mapIntKeys{m}; };
+  mapIntFree : (m : Int) -> Unit := { mapIntFree{m}; };
+
+  // HashSet<String>
+  setStrNew : () -> Int := { setStrNew{}; };
+  setStrAdd : (s : Int, val : String) -> Unit := { setStrAdd{s, val}; };
+  setStrHas : (s : Int, val : String) -> Bool := { setStrHas{s, val}; };
+  setStrRemove : (s : Int, val : String) -> Bool := { setStrRemove{s, val}; };
+  setStrLen : (s : Int) -> Int := { setStrLen{s}; };
+  setStrFree : (s : Int) -> Unit := { setStrFree{s}; };
+
+  // Ring-Buffer Deque (O(1) Stack, Queue & Double-Ended Queue)
+  dequeNew : () -> Int := { dequeNew{}; };
+  dequePushBack : (d : Int, v : Int) -> Unit := { dequePushBack{d, v}; };
+  dequePushFront : (d : Int, v : Int) -> Unit := { dequePushFront{d, v}; };
+  dequePopBack : (d : Int) -> Int := { dequePopBack{d}; };
+  dequePopFront : (d : Int) -> Int := { dequePopFront{d}; };
+  dequeLen : (d : Int) -> Int := { dequeLen{d}; };
+  dequeFree : (d : Int) -> Unit := { dequeFree{d}; };
+}

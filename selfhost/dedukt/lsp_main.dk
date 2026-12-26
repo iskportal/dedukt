@@ -1,0 +1,23 @@
+DeduKt Self-Hosted Native Language Server Binary (`selfhost.lsp_main` -> `dkc-lsp`)
+Usage: `dkc-lsp [--proof] [--comptime]`
+
+{
+  package selfhost.lsp_main;
+
+  using dedukt.sys;
+  using selfhost.lsp;
+
+  cliArgs := args{};
+  nArgs := listLen{cliArgs};
+  mut lspProof : Bool := false;
+  mut lspComptime : Bool := false;
+  mut i : Int := 0;
+  while (i < nArgs) {
+    a := listGet{cliArgs, i};
+    if (a == "--proof") { lspProof <- true; };
+    if (a == "--comptime") { lspComptime <- true; };
+    i <- i + 1;
+  };
+  rc := runNativeLsp{lspProof, lspComptime};
+  exitProcess{rc};
+}

@@ -1,0 +1,32 @@
+DeduKt Standard Library — dedukt.sync (OS Threads, Mutex, RwLock, CondVar, Barrier, Atomics & Channels)
+
+{
+  package dedukt.sync;
+
+  // OS Thread Tasks
+  taskSpawn : (fn : () -> Int) -> Int := { taskSpawn{fn}; };
+  taskAwait : (taskId : Int) -> Int := { taskAwait{taskId}; };
+
+  // Mutex
+  mutexNew : (initVal : Int) -> Int := { mutexNew{initVal}; };
+  mutexLock : (id : Int) -> Int := { mutexLock{id}; };
+  mutexUnlockSet : (id : Int, val : Int) -> Unit := { mutexUnlockSet{id, val}; };
+  mutexAdd : (id : Int, delta : Int) -> Int := { mutexAdd{id, delta}; };
+  mutexFree : (id : Int) -> Unit := { mutexFree{id}; };
+
+  // Read-Write Lock
+  rwlockNew : (initVal : Int) -> Int := { rwlockNew{initVal}; };
+  rwlockRead : (id : Int) -> Int := { rwlockRead{id}; };
+  rwlockWrite : (id : Int, val : Int) -> Unit := { rwlockWrite{id, val}; };
+  rwlockFree : (id : Int) -> Unit := { rwlockFree{id}; };
+
+  // Condition Variable & Barrier
+  condNew : () -> Int := { condNew{}; };
+  condSignal : (id : Int) -> Unit := { condSignal{id}; };
+  condBroadcast : (id : Int) -> Unit := { condBroadcast{id}; };
+  condWaitFlag : (id : Int) -> Int := { condWaitFlag{id}; };
+  condFree : (id : Int) -> Unit := { condFree{id}; };
+  barrierNew : (count : Int) -> Int := { barrierNew{count}; };
+  barrierWait : (id : Int) -> Int := { barrierWait{id}; };
+  barrierFree : (id : Int) -> Unit := { barrierFree{id}; };
+}

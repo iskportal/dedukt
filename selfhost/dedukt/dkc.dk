@@ -1,0 +1,389 @@
+DeduKt Self-Hosted Native CLI Driver (`selfhost.dkc`)
+Supports:
+  - `dkc check <file.dk> [rootDir]`
+  - `dkc build <file.dk> <output> [rootDir] [runtimeIncDir] [--lib|--shared|--static] [--openmp] [--simd] [-O0|-O2|-O3] [--gpu=cuda|--gpu=glsl] [--header=<path>]`
+  - `dkc run <file.dk> [rootDir] [runtimeIncDir]`
+  - `dkc pkg <init|add|remove|list|verify> <projDir> [args...]`
+  - `dkc <input.dk> <output.c> [rootDir]` (direct C11 emit mode)
+
+{
+  package selfhost.dkc;
+
+  using dedukt.sys;
+  using dedukt.io;
+  using selfhost.scanner;
+  using selfhost.lexer;
+  using selfhost.pkg;
+  using selfhost.resolver;
+  using selfhost.elaborator;
+  using selfhost.typecheck;
+  using selfhost.codegen;
+  using selfhost.hpc_emit;
+  using selfhost.proof_kernel;
+
+  resolveRuntimeInc : (explicitInc : String) -> String := {
+    if (strLen{explicitInc} > 0) { return explicitInc; };
+    if (envHas{"DEDUKT_RUNTIME_INC"}) { return envGet{"DEDUKT_RUNTIME_INC"}; };
+    localInc := pathJoin{cwd{}, "runtime/c"};
+    if (fileExists{pathJoin{localInc, "dedukt_rt.h"}}) { return localInc; };
+    return "runtime/c";
+  };
+
+  stripLibExt : (p : String) -> String := {
+    if (strEndsWith{p, ".so"}) { return strSlice{p, 0, strLen{p} - 3}; };
+    if (strEndsWith{p, ".a"}) { return strSlice{p, 0, strLen{p} - 2}; };
+    if (strEndsWith{p, ".dylib"}) { return strSlice{p, 0, strLen{p} - 6}; };
+    return p;
+  };
+
+  makeHeaderGuard : (outPath : String) -> String := {
+    base := stripLibExt{pathBasename{outPath}};
+    return strConcat{"DK_", strConcat{strReplace{strReplace{base, "-", "_"}, ".", "_"}, "_H"}};
+  };
+
+  invokeGccBin : (cFile : String, outBin : String, runtimeInc : String, optFlag : String, useOmp : Bool, useSimd : Bool, extraLink : List<String>) -> Int := {
+    mut argv := listEmptyStr{};
+    argv <- listPush{argv, "-std=c11"};
+    argv <- listPush{argv, "-pthread"};
+    argv <- listPush{argv, optFlag};
+    if (useOmp) { argv <- listPush{argv, "-fopenmp"}; };
+    if (useSimd) { argv <- listPush{argv, "-march=native"}; };
+    argv <- listPush{argv, strConcat{"-I", runtimeInc}};
+    argv <- listPush{argv, cFile};
+    argv <- listPush{argv, "-o"};
+    argv <- listPush{argv, outBin};
+    mut ei : Int := 0;
+    while (ei < listLen{extraLink}) { argv <- listPush{argv, listGet{extraLink, ei}}; ei <- ei + 1; };
+    argv <- listPush{argv, "-lm"};
+    argv <- listPush{argv, "-ldl"};
+    return execStatus{"gcc", argv};
+  };
+
+  invokeGccShared : (cFile : String, outLib : String, runtimeInc : String, optFlag : String, useOmp : Bool, useSimd : Bool, extraLink : List<String>) -> Int := {
+    mut argv := listEmptyStr{};
+    argv <- listPush{argv, "-std=c11"};
+    argv <- listPush{argv, "-pthread"};
+    argv <- listPush{argv, optFlag};
+    if (useOmp) { argv <- listPush{argv, "-fopenmp"}; };
+    if (useSimd) { argv <- listPush{argv, "-march=native"}; };
+    argv <- listPush{argv, strConcat{"-I", runtimeInc}};
+    argv <- listPush{argv, "-shared"};
+    argv <- listPush{argv, "-fPIC"};
+    argv <- listPush{argv, cFile};
+    argv <- listPush{argv, "-o"};
+    argv <- listPush{argv, outLib};
+    mut ei : Int := 0;
+    while (ei < listLen{extraLink}) { argv <- listPush{argv, listGet{extraLink, ei}}; ei <- ei + 1; };
+    argv <- listPush{argv, "-lm"};
+    argv <- listPush{argv, "-ldl"};
+    return execStatus{"gcc", argv};
+  };
+
+  invokeGccStatic : (cFile : String, outArchive : String, runtimeInc : String, optFlag : String, useOmp : Bool, useSimd : Bool) -> Int := {
+    objFile := strConcat{outArchive, ".o"};
+    mut argv := listEmptyStr{};
+    argv <- listPush{argv, "-std=c11"};
+    argv <- listPush{argv, "-pthread"};
+    argv <- listPush{argv, optFlag};
+    if (useOmp) { argv <- listPush{argv, "-fopenmp"}; };
+    if (useSimd) { argv <- listPush{argv, "-march=native"}; };
+    argv <- listPush{argv, strConcat{"-I", runtimeInc}};
+    argv <- listPush{argv, "-c"};
+    argv <- listPush{argv, "-fPIC"};
+    argv <- listPush{argv, cFile};
+    argv <- listPush{argv, "-o"};
+    argv <- listPush{argv, objFile};
+    rc := execStatus{"gcc", argv};
+    if (rc != 0) { return rc; };
+    mut arArgs := listEmptyStr{};
+    arArgs <- listPush{arArgs, "rcs"};
+    arArgs <- listPush{arArgs, outArchive};
+    arArgs <- listPush{arArgs, objFile};
+    arc := execStatus{"ar", arArgs};
+    removeFile{objFile};
+    return arc;
+  };
+
+  cliArgs := args{};
+  nArgs := listLen{cliArgs};
+
+  if (nArgs == 1 && (listGet{cliArgs, 0} == "--version" || listGet{cliArgs, 0} == "-v")) {
+    println{"dedukt 0.9.6"};
+  } else if (nArgs >= 1 && listGet{cliArgs, 0} == "lsp") {
+    mut lspBin := "dkc-lsp";
+    if (envHas{"DEDUKT_LSP_BIN"}) {
+      lspBin <- envGet{"DEDUKT_LSP_BIN"};
+    } else if (fileExists{pathJoin{cwd{}, "build/dkc-lsp"}}) {
+      lspBin <- pathJoin{cwd{}, "build/dkc-lsp"};
+    };
+    mut lspArgs := listEmptyStr{};
+    mut li : Int := 1;
+    while (li < nArgs) {
+      lspArgs <- listPush{lspArgs, listGet{cliArgs, li}};
+      li <- li + 1;
+    };
+    rc := execStatus{lspBin, lspArgs};
+    exitProcess{rc};
+  } else if (nArgs < 2) {
+    println{"usage: dkc <input.dk> <output.c> [rootDir] | dkc <check|build|run|pkg> ..."};
+  } else {
+    cmd := listGet{cliArgs, 0};
+
+    if (cmd == "check") {
+      mut cpos := listEmptyStr{};
+      mut proofMode : Bool := false;
+      mut ci : Int := 1;
+      while (ci < nArgs) {
+        ca := listGet{cliArgs, ci};
+        if (ca == "--proof") {
+          proofMode <- true;
+        } else {
+          cpos <- listPush{cpos, ca};
+        };
+        ci <- ci + 1;
+      };
+      if (listLen{cpos} < 1) {
+        println{"usage: dkc check [--proof] <file.dk> [rootDir]"};
+      } else {
+        inFile := listGet{cpos, 0};
+        mut rootDir := pathDirname{inFile};
+        if (listLen{cpos} >= 2) { rootDir <- listGet{cpos, 1}; };
+        loaded := loadProjectTokens{inFile, rootDir};
+        if (strLen{loaded.error} > 0) {
+          println{loaded.error};
+        } else {
+          elab := elaborateSelfhostTokens{loaded.toks};
+          if (strLen{elab.error} > 0) {
+            println{elab.error};
+          } else {
+          tc := typecheckTokens{elab.toks};
+          if (!tc.ok) {
+            println{tc.error};
+          } else if (proofMode) {
+            pr := verifyProofModule{elab.toks};
+            if (!pr.ok) {
+              println{pr.error};
+            } else {
+              pmsg := strConcat{"dkc check --proof: ok (", strConcat{intToStr{pr.theorems}, strConcat{" theorem(s), ", strConcat{intToStr{pr.inductives}, strConcat{" inductive(s), ", strConcat{intToStr{pr.axioms}, strConcat{" axiom(s), ", strConcat{intToStr{pr.totalFns}, " total fn(s))"}}}}}}}};
+              println{pmsg};
+            };
+          } else {
+            msg := strConcat{"dkc check: ok (", strConcat{intToStr{listLen{elab.toks}}, strConcat{" tokens, ", strConcat{intToStr{tc.fnCount}, strConcat{" fn, ", strConcat{intToStr{tc.ctxCount}, strConcat{" ctx, ", strConcat{intToStr{tc.sumCount}, " sum)"}}}}}}}};
+            println{msg};
+          };
+          };
+        };
+      };
+    } else if (cmd == "build") {
+      // Separate positional args from flags (`--lib`, `--shared`, `--static`, `--openmp`, `--simd`, `-O0|-O2|-O3`, `--gpu=...`, `--header=...`)
+      mut pos := listEmptyStr{};
+      mut kind := "bin";
+      mut optFlag := "-O2";
+      mut useOmp : Bool := false;
+      mut useSimd : Bool := false;
+      mut gpuTarget := "";
+      mut headerPath := "";
+      mut extraLink := listEmptyStr{};
+      mut ai : Int := 1;
+      while (ai < nArgs) {
+        a := listGet{cliArgs, ai};
+        if (a == "--lib" || a == "--shared") {
+          kind <- "shared";
+        } else if (a == "--static") {
+          kind <- "static";
+        } else if (a == "--openmp") {
+          useOmp <- true;
+        } else if (a == "--simd") {
+          useSimd <- true;
+          optFlag <- "-O3";
+        } else if (a == "-O0" || a == "-O2" || a == "-O3") {
+          optFlag <- a;
+        } else if (strStartsWith{a, "--gpu="}) {
+          gpuTarget <- strSlice{a, 6, strLen{a}};
+        } else if (strStartsWith{a, "--header="}) {
+          headerPath <- strSlice{a, 9, strLen{a}};
+        } else if (strStartsWith{a, "-l"} || strStartsWith{a, "-L"} || strStartsWith{a, "-I"} || strStartsWith{a, "-Wl,"}) {
+          extraLink <- listPush{extraLink, a};
+        } else {
+          pos <- listPush{pos, a};
+        };
+        ai <- ai + 1;
+      };
+
+      if (listLen{pos} < 2) {
+        println{"usage: dkc build <input.dk> <output> [rootDir] [runtimeIncDir] [--lib|--static] [--openmp] [--simd] [--gpu=cuda|glsl]"};
+      } else {
+        inFile := listGet{pos, 0};
+        outPath := listGet{pos, 1};
+        mut rootDir := pathDirname{inFile};
+        if (listLen{pos} >= 3) { rootDir <- listGet{pos, 2}; };
+        mut explicitInc := "";
+        if (listLen{pos} >= 4) { explicitInc <- listGet{pos, 3}; };
+        runtimeInc := resolveRuntimeInc{explicitInc};
+
+        loaded := loadProjectTokens{inFile, rootDir};
+        if (strLen{loaded.error} > 0) {
+          println{loaded.error};
+        } else {
+          elab := elaborateSelfhostTokens{loaded.toks};
+          if (strLen{elab.error} > 0) {
+            println{elab.error};
+          } else {
+          tc := typecheckTokens{elab.toks};
+          if (!tc.ok) {
+            println{tc.error};
+          } else {
+            emitMain := kind == "bin";
+            cSrc := compileModuleToC{elab.toks, emitMain};
+            cFile := strConcat{outPath, ".c"};
+            writeFile{cFile, cSrc};
+
+            mut rc : Int := 0;
+            if (kind == "shared") {
+              rc <- invokeGccShared{cFile, outPath, runtimeInc, optFlag, useOmp, useSimd, extraLink};
+            } else if (kind == "static") {
+              rc <- invokeGccStatic{cFile, outPath, runtimeInc, optFlag, useOmp, useSimd};
+            } else {
+              rc <- invokeGccBin{cFile, outPath, runtimeInc, optFlag, useOmp, useSimd, extraLink};
+            };
+
+            if (rc != 0) {
+              println{strConcat{"dkc build: gcc failed with status ", intToStr{rc}}};
+            } else {
+              if (kind == "shared" || kind == "static" || strLen{headerPath} > 0) {
+                mut hPath := headerPath;
+                if (strLen{hPath} == 0) {
+                  hPath <- strConcat{stripLibExt{outPath}, ".h"};
+                };
+                hSrc := emitCHeader{elab.toks, makeHeaderGuard{outPath}};
+                writeFile{hPath, hSrc};
+              };
+              if (gpuTarget == "cuda" || gpuTarget == "glsl") {
+                mut gpuExt := ".comp";
+                if (gpuTarget == "cuda") { gpuExt <- ".cu"; };
+                gpuPath := strConcat{stripLibExt{outPath}, gpuExt};
+                gpuSrc := emitGpuSource{elab.toks, gpuTarget};
+                writeFile{gpuPath, gpuSrc};
+              };
+              println{strConcat{"dkc build: ok ", outPath}};
+              println{sha256{cSrc}};
+            };
+          };
+          };
+        };
+      };
+    } else if (cmd == "run") {
+      inFile := listGet{cliArgs, 1};
+      mut rootDir := pathDirname{inFile};
+      if (nArgs >= 3) { rootDir <- listGet{cliArgs, 2}; };
+      mut explicitInc := "";
+      if (nArgs >= 4) { explicitInc <- listGet{cliArgs, 3}; };
+      runtimeInc := resolveRuntimeInc{explicitInc};
+
+      loaded := loadProjectTokens{inFile, rootDir};
+      if (strLen{loaded.error} > 0) {
+        println{loaded.error};
+      } else {
+        elab := elaborateSelfhostTokens{loaded.toks};
+        if (strLen{elab.error} > 0) {
+          println{elab.error};
+        } else {
+        tc := typecheckTokens{elab.toks};
+        if (!tc.ok) {
+          println{tc.error};
+        } else {
+          cSrc := compileModuleToC{elab.toks, true};
+          tmpBin := strConcat{inFile, ".dkc_run_bin"};
+          tmpC := strConcat{tmpBin, ".c"};
+          writeFile{tmpC, cSrc};
+          rc := invokeGccBin{tmpC, tmpBin, runtimeInc, "-O2", false, false, listEmptyStr{}};
+          if (rc != 0) {
+            println{strConcat{"dkc run: gcc failed with status ", intToStr{rc}}};
+          } else {
+            runOut := execStdout{tmpBin, listEmptyStr{}};
+            print{runOut};
+          };
+          removeFile{tmpC};
+          removeFile{tmpBin};
+        };
+        };
+      };
+    } else if (cmd == "ast") {
+      inFile := listGet{cliArgs, 1};
+      mut rootDir := pathDirname{inFile};
+      if (nArgs >= 3) { rootDir <- listGet{cliArgs, 2}; };
+      loaded := loadProjectTokens{inFile, rootDir};
+      if (strLen{loaded.error} > 0) {
+        println{loaded.error};
+      } else {
+        elab := elaborateSelfhostTokens{loaded.toks};
+        if (strLen{elab.error} > 0) {
+          println{elab.error};
+        } else {
+          tc := typecheckTokens{elab.toks};
+          if (!tc.ok) {
+            println{tc.error};
+          } else {
+            j1 := strConcat{"{\"ok\":true,\"tokens\":", intToStr{listLen{elab.toks}}};
+            j2 := strConcat{j1, strConcat{",\"functions\":", intToStr{tc.fnCount}}};
+            j3 := strConcat{j2, strConcat{",\"contexts\":", intToStr{tc.ctxCount}}};
+            j4 := strConcat{j3, strConcat{",\"sums\":", strConcat{intToStr{tc.sumCount}, "}"}}};
+            println{j4};
+          };
+        };
+      };
+    } else if (cmd == "pkg") {
+      sub := listGet{cliArgs, 1};
+      mut projDir := cwd{};
+      if (nArgs >= 3) { projDir <- listGet{cliArgs, 2}; };
+      if (sub == "init") {
+        mut pkgName := "";
+        if (nArgs >= 4) { pkgName <- listGet{cliArgs, 3}; };
+        println{pkgInit{projDir, pkgName}};
+      } else if (sub == "add") {
+        if (nArgs < 5) {
+          println{"usage: dkc pkg add <projDir> <alias> <locator>"};
+        } else {
+          println{pkgAdd{projDir, listGet{cliArgs, 3}, listGet{cliArgs, 4}}};
+        };
+      } else if (sub == "remove") {
+        if (nArgs < 4) {
+          println{"usage: dkc pkg remove <projDir> <alias>"};
+        } else {
+          println{pkgRemove{projDir, listGet{cliArgs, 3}}};
+        };
+      } else if (sub == "list") {
+        println{pkgList{projDir}};
+      } else if (sub == "verify") {
+        println{pkgVerify{projDir}};
+      } else {
+        println{"usage: dkc pkg <init|add|remove|list|verify> <projDir> [args...]"};
+      };
+    } else {
+      inFile := cmd;
+      outFile := listGet{cliArgs, 1};
+      mut rootDir := pathDirname{inFile};
+      if (nArgs >= 3) { rootDir <- listGet{cliArgs, 2}; };
+
+      loaded := loadProjectTokens{inFile, rootDir};
+      if (strLen{loaded.error} > 0) {
+        println{loaded.error};
+      } else {
+        elab := elaborateSelfhostTokens{loaded.toks};
+        if (strLen{elab.error} > 0) {
+          println{elab.error};
+        } else {
+        tc := typecheckTokens{elab.toks};
+        if (!tc.ok) {
+          println{tc.error};
+        } else {
+          cSrc := compileModuleToC{elab.toks, true};
+          writeFile{outFile, cSrc};
+          println{strConcat{"dkc: ok (", strConcat{intToStr{listLen{elab.toks}}, " tokens)"}}};
+          println{sha256{cSrc}};
+        };
+        };
+      };
+    };
+  };
+}

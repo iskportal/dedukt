@@ -1,0 +1,253 @@
+/* ==========================================================================
+ * NuKleus v0.2.2 — Compiled TailwindCSS v4 Theme
+ * Organization: Independent Society of Knowledge (ISK)
+ * Anchors: u = 8px, t0 = 16px, hairline = 1px, structural = 2px
+ * DO NOT EDIT DIRECTLY — generated from nukleus.tokens.json
+ * ========================================================================== */
+
+:root {
+  /* Neutral monochrome scale (zero-chroma) */
+  --color-gray-0: #FFFFFF;
+  --color-gray-10: #F4F4F4;
+  --color-gray-20: #E0E0E0;
+  --color-gray-30: #C6C6C6;
+  --color-gray-40: #A8A8A8;
+  --color-gray-50: #8D8D8D;
+  --color-gray-60: #6F6F6F;
+  --color-gray-70: #525252;
+  --color-gray-80: #393939;
+  --color-gray-90: #262626;
+  --color-gray-95: #161616;
+  --color-gray-100: #000000;
+
+  /* Orion accent scale */
+  --color-orion-10: #F5F0FF;
+  --color-orion-20: #E5D6FF;
+  --color-orion-30: #CEB0FF;
+  --color-orion-40: #B182FF;
+  --color-orion-50: #9B5CFF;
+  --color-orion-60: #7017FF;
+  --color-orion-70: #590CD6;
+  --color-orion-80: #4107A3;
+  --color-orion-90: #2A046E;
+  --color-orion-100: #180240;
+
+  /* Semantic color aliases (bound to active mode custom properties) */
+  --color-nu-bg-canvas: var(--nu-bg-canvas);
+  --color-nu-bg-cell: var(--nu-bg-cell);
+  --color-nu-bg-cell-hover: var(--nu-bg-cell-hover);
+  --color-nu-ink-primary: var(--nu-ink-primary);
+  --color-nu-ink-secondary: var(--nu-ink-secondary);
+  --color-nu-ink-muted: var(--nu-ink-muted);
+  --color-nu-ink-on-accent: var(--nu-ink-on-accent);
+  --color-nu-rule-hairline: var(--nu-rule-hairline);
+  --color-nu-rule-structural: var(--nu-rule-structural);
+  --color-nu-accent-primary: var(--nu-accent-primary);
+  --color-nu-accent-hover: var(--nu-accent-hover);
+  --color-nu-accent-subtle: var(--nu-accent-subtle);
+  --color-nu-notify-info: var(--nu-notify-info);
+  --color-nu-notify-success: var(--nu-notify-success);
+  --color-nu-notify-warning: var(--nu-notify-warning);
+  --color-nu-notify-error: var(--nu-notify-error);
+
+  /* IBM Plex font stacks */
+  --font-nu-ui: "IBM Plex Sans", sans-serif;
+  --font-nu-editorial: "IBM Plex Serif", serif;
+  --font-nu-mono: "IBM Plex Mono", monospace;
+  --font-nu-math: "IBM Plex Math", "STIX Two Math", math;
+
+  /* Light-first weight hierarchy: 300 default, 400 bold, 500 black */
+  --font-weight-nu-default: 300;
+  --font-weight-nu-bold: 400;
+  --font-weight-nu-black: 500;
+
+  /* IBM Type Scale (n=1..9 fixed; n=10..22 fluid across 320px..1312px) */
+  --text-nu-01: 12px;
+  --text-nu-02: 14px;
+  --text-nu-03: 16px;
+  --text-nu-04: 18px;
+  --text-nu-05: 20px;
+  --text-nu-06: 24px;
+  --text-nu-07: 28px;
+  --text-nu-08: 32px;
+  --text-nu-09: 36px;
+  --text-nu-10: clamp(32.00px, calc(1.0081vw + 28.77px), 42px);
+  --text-nu-11: clamp(32.00px, calc(1.6129vw + 26.84px), 48px);
+  --text-nu-12: clamp(32.00px, calc(2.2177vw + 24.90px), 54px);
+  --text-nu-13: clamp(33.00px, calc(2.7218vw + 24.29px), 60px);
+  --text-nu-14: clamp(37.40px, calc(3.0847vw + 27.53px), 68px);
+  --text-nu-15: clamp(41.80px, calc(3.4476vw + 30.77px), 76px);
+  --text-nu-16: clamp(46.20px, calc(3.8105vw + 34.01px), 84px);
+  --text-nu-17: clamp(50.60px, calc(4.1734vw + 37.25px), 92px);
+  --text-nu-18: clamp(56.10px, calc(4.6270vw + 41.29px), 102px);
+  --text-nu-19: clamp(61.60px, calc(5.0806vw + 45.34px), 112px);
+  --text-nu-20: clamp(67.10px, calc(5.5343vw + 49.39px), 122px);
+  --text-nu-21: clamp(72.60px, calc(5.9879vw + 53.44px), 132px);
+  --text-nu-22: clamp(79.20px, calc(6.5323vw + 58.30px), 144px);
+
+  /* IBM 2x Spacing Scale (n * u) */
+  --spacing-nu-025: 2px;
+  --spacing-nu-05: 4px;
+  --spacing-nu-1: 8px;
+  --spacing-nu-15: 12px;
+  --spacing-nu-2: 16px;
+  --spacing-nu-3: 24px;
+  --spacing-nu-4: 32px;
+  --spacing-nu-6: 48px;
+  --spacing-nu-8: 64px;
+  --spacing-nu-12: 96px;
+
+  /* IBM Motion Primitives (Durations & Cubic Beziers) */
+  --nu-duration-fast-01: 70ms;
+  --nu-duration-fast-02: 110ms;
+  --nu-duration-moderate-01: 150ms;
+  --nu-duration-moderate-02: 240ms;
+  --nu-duration-slow-01: 400ms;
+  --nu-duration-slow-02: 700ms;
+  --nu-ease-productive-standard: cubic-bezier(0.2, 0, 0.38, 0.9);
+  --nu-ease-productive-entrance: cubic-bezier(0, 0, 0.38, 0.9);
+  --nu-ease-productive-exit: cubic-bezier(0.2, 0, 1, 0.9);
+  --nu-ease-expressive-standard: cubic-bezier(0.4, 0.14, 0.3, 1);
+  --nu-ease-expressive-entrance: cubic-bezier(0, 0, 0.3, 1);
+  --nu-ease-expressive-exit: cubic-bezier(0.4, 0.14, 1, 1);
+
+  /* Strict brutalist geometry */
+  --radius-none: 0px;
+  --shadow-none: none;
+  --nu-stroke-hairline: 1px;
+  --nu-stroke-structural: 2px;
+}
+
+/* Semantic Light Mode (Default) & Semantic Motion Shorthands */
+:root, [data-theme="light"] {
+  color-scheme: light;
+  --nu-bg-canvas: #FFFFFF;
+  --nu-bg-cell: #F4F4F4;
+  --nu-bg-cell-hover: #E0E0E0;
+  --nu-ink-primary: #000000;
+  --nu-ink-secondary: #525252;
+  --nu-ink-muted: #6F6F6F;
+  --nu-ink-on-accent: #FFFFFF;
+  --nu-rule-hairline: #C6C6C6;
+  --nu-rule-structural: #000000;
+  --nu-accent-primary: #7017FF;
+  --nu-accent-hover: #590CD6;
+  --nu-accent-subtle: #F5F0FF;
+  --nu-notify-info: #0F62FE;
+  --nu-notify-success: #198038;
+  --nu-notify-warning: #B28600;
+  --nu-notify-error: #DA1E28;
+
+  --nu-productive-react-in: var(--nu-duration-fast-01) var(--nu-ease-productive-standard);
+  --nu-productive-react-out: var(--nu-duration-fast-02) var(--nu-ease-productive-standard);
+  --nu-productive-entrance: var(--nu-duration-moderate-01) var(--nu-ease-productive-entrance);
+  --nu-productive-exit: var(--nu-duration-fast-02) var(--nu-ease-productive-exit);
+  --nu-expressive-react-in: var(--nu-duration-moderate-01) var(--nu-ease-expressive-standard);
+  --nu-expressive-react-out: var(--nu-duration-moderate-02) var(--nu-ease-expressive-standard);
+  --nu-expressive-entrance: var(--nu-duration-slow-01) var(--nu-ease-expressive-entrance);
+  --nu-expressive-exit: var(--nu-duration-moderate-02) var(--nu-ease-expressive-exit);
+}
+
+/* Semantic Dark Mode (Brutalist pure-black polarity) */
+.dark, [data-theme="dark"] {
+  color-scheme: dark;
+  --nu-bg-canvas: #000000;
+  --nu-bg-cell: #161616;
+  --nu-bg-cell-hover: #262626;
+  --nu-ink-primary: #FFFFFF;
+  --nu-ink-secondary: #C6C6C6;
+  --nu-ink-muted: #A8A8A8;
+  --nu-ink-on-accent: #000000;
+  --nu-rule-hairline: #393939;
+  --nu-rule-structural: #FFFFFF;
+  --nu-accent-primary: #9B5CFF;
+  --nu-accent-hover: #B182FF;
+  --nu-accent-subtle: #180240;
+  --nu-notify-info: #4589FF;
+  --nu-notify-success: #42BE65;
+  --nu-notify-warning: #F1C21B;
+  --nu-notify-error: #FA4D56;
+}
+
+/* Reduced Motion Accessibility Override */
+@media (prefers-reduced-motion: reduce) {
+  :root, [data-theme="light"], .dark, [data-theme="dark"] {
+    --nu-duration-fast-01: 0ms;
+    --nu-duration-fast-02: 0ms;
+    --nu-duration-moderate-01: 0ms;
+    --nu-duration-moderate-02: 0ms;
+    --nu-duration-slow-01: 0ms;
+    --nu-duration-slow-02: 0ms;
+  }
+}
+
+/* Base NuKleus Typography & MathML */
+html {
+  font-family: var(--font-nu-ui);
+  font-weight: var(--font-weight-nu-default);
+  font-size: var(--text-nu-03);
+  background-color: var(--nu-bg-canvas);
+  color: var(--nu-ink-primary);
+}
+
+strong, b, .nu-bold { font-weight: var(--font-weight-nu-bold); }
+.nu-black { font-weight: var(--font-weight-nu-black); }
+.nu-editorial { font-family: var(--font-nu-editorial); line-height: 1.6; }
+.nu-mono { font-family: var(--font-nu-mono); font-variant-numeric: tabular-nums; }
+.nu-micro {
+  font-family: var(--font-nu-mono);
+  font-size: var(--text-nu-01);
+  font-weight: var(--font-weight-nu-bold);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+math {
+  font-family: var(--font-nu-math);
+  font-weight: var(--font-weight-nu-bold);
+}
+
+/* Strict No-Round Enforcement & Brutalist Inset Focus */
+.nu-surface, .nu-layout, .nu-container, .nu-action { border-radius: 0; box-shadow: none; }
+.nu-focusable:focus-visible {
+  outline: 2px solid var(--nu-accent-primary);
+  outline-offset: -2px;
+}
+
+/* IBM 2x Grid Grammar (16 / 8 / 4 columns) */
+.nu-layout--2x-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+@media (min-width: 672px) {
+  .nu-layout--2x-grid { grid-template-columns: repeat(8, minmax(0, 1fr)); }
+}
+@media (min-width: 1056px) {
+  .nu-layout--2x-grid { grid-template-columns: repeat(16, minmax(0, 1fr)); }
+}
+
+.nu-layout--stack { display: flex; flex-direction: column; }
+.nu-layout--split { display: grid; grid-template-columns: minmax(0, 1fr); }
+@media (min-width: 1056px) {
+  .nu-layout--split-10-6 { grid-template-columns: 10fr 6fr; }
+  .nu-layout--split-12-4 { grid-template-columns: 12fr 4fr; }
+  .nu-layout--split-8-8  { grid-template-columns: 1fr 1fr; }
+}
+
+/* Seam Modes: Collapsed (1px shared seam), Narrow (2u), Wide (4u) */
+.nu-seam--collapsed {
+  gap: 1px;
+  background-color: var(--nu-rule-hairline);
+  border: 2px solid var(--nu-rule-structural);
+}
+.nu-seam--narrow { gap: 16px; background-color: transparent; }
+.nu-seam--wide   { gap: 32px; background-color: transparent; }
+
+/* Uniform Container Padding & Surface Tiers */
+.nu-pad--standard { padding: 24px; }
+.nu-pad--compact  { padding: 16px; }
+.nu-surface--canvas { background-color: var(--nu-bg-canvas); }
+.nu-surface--cell   { background-color: var(--nu-bg-cell); }
+.nu-surface--accent { background-color: var(--nu-accent-primary); color: var(--nu-ink-on-accent); }
+.nu-stroke--hairline   { border: 1px solid var(--nu-rule-hairline); }
+.nu-stroke--structural { border: 2px solid var(--nu-rule-structural); }
+.nu-accent-bar { border-top: 2px solid var(--nu-accent-primary); }

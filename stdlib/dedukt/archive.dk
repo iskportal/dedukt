@@ -1,0 +1,9 @@
+DeduKt Extended Library — dedukt.archive (POSIX USTAR TAR Creation, Listing & Extraction)
+
+{
+  package dedukt.archive;
+
+  tarCreate : (tarPath : String, filePaths : List<String>) -> Bool := { tarCreate{tarPath, filePaths}; };
+  tarList : (tarPath : String) -> List<String> := { tarList{tarPath}; };
+  tarExtract : (tarPath : String, destDir : String) -> Bool := { tarExtract{tarPath, destDir}; };
+}

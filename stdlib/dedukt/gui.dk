@@ -1,0 +1,26 @@
+DeduKt Standard Library — dedukt.gui (Native Window, Event Loop & 2D Software Framebuffer)
+
+{
+  package dedukt.gui;
+
+  // Window Lifecycle & Events (runtime SDL2 backend with automatic headless framebuffer fallback)
+  guiCreateWindow : (title : String, width : Int, height : Int) -> Int := { guiCreateWindow{title, width, height}; };
+  guiDestroyWindow : (win : Int) -> Unit := { guiDestroyWindow{win}; };
+  guiIsOpen : (win : Int) -> Bool := { guiIsOpen{win}; };
+  guiPollEvent : (win : Int) -> Int := { guiPollEvent{win}; };
+  guiLastKey : (win : Int) -> Int := { guiLastKey{win}; };
+  guiMouseX : (win : Int) -> Int := { guiMouseX{win}; };
+  guiMouseY : (win : Int) -> Int := { guiMouseY{win}; };
+  guiBackend : (win : Int) -> String := { guiBackend{win}; };
+
+  // 2D Framebuffer Drawing Primitives & Image Export
+  guiClear : (win : Int, rgb : Int) -> Unit := { guiClear{win, rgb}; };
+  guiSetPixel : (win : Int, x : Int, y : Int, rgb : Int) -> Unit := { guiSetPixel{win, x, y, rgb}; };
+  guiGetPixel : (win : Int, x : Int, y : Int) -> Int := { guiGetPixel{win, x, y}; };
+  guiFillRect : (win : Int, x : Int, y : Int, w : Int, h : Int, rgb : Int) -> Unit := { guiFillRect{win, x, y, w, h, rgb}; };
+  guiDrawLine : (win : Int, x0 : Int, y0 : Int, x1 : Int, y1 : Int, rgb : Int) -> Unit := { guiDrawLine{win, x0, y0, x1, y1, rgb}; };
+  guiDrawCircle : (win : Int, cx : Int, cy : Int, r : Int, rgb : Int) -> Unit := { guiDrawCircle{win, cx, cy, r, rgb}; };
+  guiPresent : (win : Int) -> Unit := { guiPresent{win}; };
+  guiSavePpm : (win : Int, path : String) -> Bool := { guiSavePpm{win, path}; };
+}
+// Extended GUI primitives: guiWidth, guiHeight, guiResize, guiDrawText, guiSaveBmp, guiLoadPpm

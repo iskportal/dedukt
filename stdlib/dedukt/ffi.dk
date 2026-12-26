@@ -1,0 +1,35 @@
+DeduKt Standard Library — dedukt.ffi (Dynamic Libraries, Raw Pointers & Hardware Device FD I/O)
+
+{
+  package dedukt.ffi;
+
+  // Dynamic Library Loading (dlopen / dlsym / dlclose)
+  dlOpen : (path : String) -> Int := { dlOpen{path}; };
+  dlSym : (handle : Int, name : String) -> Int := { dlSym{handle, name}; };
+  dlClose : (handle : Int) -> Unit := { dlClose{handle}; };
+  dlError : () -> String := { dlError{}; };
+  ffiCallF64_1 : (fnPtr : Int, a : Float64) -> Float64 := { ffiCallF64_1{fnPtr, a}; };
+  ffiCallI64_1 : (fnPtr : Int, a : Int) -> Int := { ffiCallI64_1{fnPtr, a}; };
+  ffiCallI64_2 : (fnPtr : Int, a : Int, b : Int) -> Int := { ffiCallI64_2{fnPtr, a, b}; };
+
+  // Raw Memory & Pointer Access (C structs, DMA/MMIO buffers)
+  ptrAlloc : (bytes : Int) -> Int := { ptrAlloc{bytes}; };
+  ptrFree : (ptr : Int) -> Unit := { ptrFree{ptr}; };
+  ptrReadU8 : (ptr : Int, offset : Int) -> Int := { ptrReadU8{ptr, offset}; };
+  ptrWriteU8 : (ptr : Int, offset : Int, val : Int) -> Unit := { ptrWriteU8{ptr, offset, val}; };
+  ptrReadI32 : (ptr : Int, offset : Int) -> Int := { ptrReadI32{ptr, offset}; };
+  ptrWriteI32 : (ptr : Int, offset : Int, val : Int) -> Unit := { ptrWriteI32{ptr, offset, val}; };
+  ptrReadI64 : (ptr : Int, offset : Int) -> Int := { ptrReadI64{ptr, offset}; };
+  ptrWriteI64 : (ptr : Int, offset : Int, val : Int) -> Unit := { ptrWriteI64{ptr, offset, val}; };
+  ptrReadF64 : (ptr : Int, offset : Int) -> Float64 := { ptrReadF64{ptr, offset}; };
+  ptrWriteF64 : (ptr : Int, offset : Int, val : Float64) -> Unit := { ptrWriteF64{ptr, offset, val}; };
+  ptrCopy : (dst : Int, src : Int, bytes : Int) -> Unit := { ptrCopy{dst, src, bytes}; };
+
+  // POSIX File Descriptors & Hardware Device I/O (/dev/*, serial, GPIO, ioctl)
+  fdOpen : (path : String, flags : Int, mode : Int) -> Int := { fdOpen{path, flags, mode}; };
+  fdClose : (fd : Int) -> Unit := { fdClose{fd}; };
+  fdRead : (fd : Int, maxBytes : Int) -> String := { fdRead{fd, maxBytes}; };
+  fdWrite : (fd : Int, data : String) -> Int := { fdWrite{fd, data}; };
+  fdSeek : (fd : Int, offset : Int, whence : Int) -> Int := { fdSeek{fd, offset, whence}; };
+  fdIoctl : (fd : Int, request : Int, argPtr : Int) -> Int := { fdIoctl{fd, request, argPtr}; };
+}

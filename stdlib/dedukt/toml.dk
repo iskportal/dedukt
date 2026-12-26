@@ -1,0 +1,10 @@
+DeduKt Extended Library — dedukt.toml (TOML Configuration Parser)
+
+{
+  package dedukt.toml;
+
+  tomlHasKey : (doc : String, section : String, key : String) -> Bool := { tomlHasKey{doc, section, key}; };
+  tomlGetStr : (doc : String, section : String, key : String) -> String := { tomlGetStr{doc, section, key}; };
+  tomlGetInt : (doc : String, section : String, key : String) -> Int := { tomlGetInt{doc, section, key}; };
+  tomlGetBool : (doc : String, section : String, key : String) -> Bool := { tomlGetBool{doc, section, key}; };
+}

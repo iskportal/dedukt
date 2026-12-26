@@ -1,0 +1,13 @@
+DeduKt System Library — dedukt.fs (Complete Filesystem Metadata, Permissions, Links & Temp Files)
+
+{
+  package dedukt.fs;
+
+  copyFile : (src : String, dst : String) -> Bool := { copyFile{src, dst}; };
+  chmodFile : (path : String, mode : Int) -> Bool := { chmodFile{path, mode}; };
+  symlinkCreate : (target : String, linkPath : String) -> Bool := { symlinkCreate{target, linkPath}; };
+  readLink : (path : String) -> String := { readLink{path}; };
+  canonicalPath : (path : String) -> String := { canonicalPath{path}; };
+  fileMtimeMs : (path : String) -> Int := { fileMtimeMs{path}; };
+  tempFile : (prefix : String) -> String := { tempFile{prefix}; };
+}

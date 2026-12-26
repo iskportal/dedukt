@@ -1,0 +1,15 @@
+DeduKt Standard Library — dedukt.test (Built-In Native Test Runner & Assertions)
+
+{
+  package dedukt.test;
+
+  testReset : () -> Unit := { testReset{}; };
+  testPassed : () -> Int := { testPassed{}; };
+  testFailed : () -> Int := { testFailed{}; };
+  assertTrue : (cond : Bool, name : String) -> Bool := { assertTrue{cond, name}; };
+  assertEqInt : (actual : Int, expected : Int, name : String) -> Bool := { assertEqInt{actual, expected, name}; };
+  assertEqStr : (actual : String, expected : String, name : String) -> Bool := { assertEqStr{actual, expected, name}; };
+  assertEqBool : (actual : Bool, expected : Bool, name : String) -> Bool := { assertEqBool{actual, expected, name}; };
+  assertApprox : (actual : Float64, expected : Float64, tol : Float64, name : String) -> Bool := { assertApprox{actual, expected, tol, name}; };
+  testSummary : () -> Int := { testSummary{}; };
+}

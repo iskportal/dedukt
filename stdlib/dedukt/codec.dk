@@ -1,0 +1,12 @@
+DeduKt Data Library — dedukt.codec (Base64, Hexadecimal & URL Encoding)
+
+{
+  package dedukt.codec;
+
+  base64Encode : (s : String) -> String := { base64Encode{s}; };
+  base64Decode : (s : String) -> String := { base64Decode{s}; };
+  hexEncode : (s : String) -> String := { hexEncode{s}; };
+  hexDecode : (s : String) -> String := { hexDecode{s}; };
+  urlEncode : (s : String) -> String := { urlEncode{s}; };
+  urlDecode : (s : String) -> String := { urlDecode{s}; };
+}

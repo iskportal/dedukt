@@ -1,0 +1,34 @@
+DeduKt Standard Library — dedukt.hpc (SIMD, Work-Stealing Parallelism, Atomics & Channels)
+
+{
+  package dedukt.hpc;
+
+  // Fixed-tree bit-identical parallel summation of 1.0 .. n.0 ([NUM-PAR-001])
+  sumRangeF64 : (n : Int) -> Float64 := { hpcSumRangeF64{n}; };
+
+  // Portable SIMD Vector Operations (Float64)
+  vecAddF64 : (a : List<Float64>, b : List<Float64>) -> List<Float64> := { simdVecAddF64{a, b}; };
+  vecMulF64 : (a : List<Float64>, b : List<Float64>) -> List<Float64> := { simdVecMulF64{a, b}; };
+  vecSaxpyF64 : (alpha : Float64, x : List<Float64>, y : List<Float64>) -> List<Float64> := { simdVecSaxpyF64{alpha, x, y}; };
+  vecDotF64 : (a : List<Float64>, b : List<Float64>) -> Float64 := { simdVecDotF64{a, b}; };
+  vecSumF64 : (a : List<Float64>) -> Float64 := { simdVecSumF64{a}; };
+  simdWidth : () -> Int := { simdWidthF64{}; };
+
+  // Lock-Free Native AtomicI64 (`<stdatomic.h>` acquire-release)
+  atomicNew : (init : Int) -> Int := { hpcAtomicNew{init}; };
+  atomicLoad : (handle : Int) -> Int := { hpcAtomicLoad{handle}; };
+  atomicStore : (handle : Int, value : Int) -> Unit := { hpcAtomicStore{handle, value}; };
+  atomicAdd : (handle : Int, delta : Int) -> Int := { hpcAtomicAdd{handle, delta}; };
+  atomicCas : (handle : Int, expected : Int, desired : Int) -> Bool := { hpcAtomicCas{handle, expected, desired}; };
+
+  // Bounded Thread-Safe MPMC ChannelI64 (`pthread_mutex`/`cond`)
+  chanNew : (capacity : Int) -> Int := { hpcChanNew{capacity}; };
+  chanSend : (handle : Int, value : Int) -> Bool := { hpcChanSend{handle, value}; };
+  chanRecv : (handle : Int) -> Int := { hpcChanRecv{handle}; };
+  chanLen : (handle : Int) -> Int := { hpcChanLen{handle}; };
+  chanClose : (handle : Int) -> Unit := { hpcChanClose{handle}; };
+
+  // Structured Work-Stealing Parallel Loops & Fixed-Tree Reductions (`[NUM-PAR-001]`)
+  parFor : (n : Int, body : (Int) -> Unit) -> Unit := { hpcParFor{n, body}; };
+  parReduceF64 : (n : Int, body : (Int) -> Float64) -> Float64 := { hpcParReduceF64{n, body}; };
+}

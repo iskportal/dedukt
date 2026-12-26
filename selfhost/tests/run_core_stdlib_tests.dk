@@ -1,0 +1,250 @@
+DeduKt Native Core, System & Data-Interchange Standard Library Test Suite
+
+{
+  using dedukt.string;
+  using dedukt.collections;
+  using dedukt.parse;
+  using dedukt.regex;
+  using dedukt.fs;
+  using dedukt.io;
+  using dedukt.sys;
+  using dedukt.process;
+  using dedukt.memory;
+  using dedukt.sync;
+  using dedukt.net;
+  using dedukt.codec;
+  using dedukt.json;
+  using dedukt.csv;
+  using dedukt.random;
+  using dedukt.test;
+
+  testReset{};
+
+  println{"=== 1. Core String, UTF-8 & StringBuilder ==="};
+  assertEqStr{strUpper{"deduKt!"}, "DEDUKT!", "string: strUpper"};
+  assertEqStr{strLower{"DeduKT!"}, "dedukt!", "string: strLower"};
+  assertEqBool{strContains{"hello systems world", "systems"}, true, "string: strContains hit"};
+  assertEqBool{strContains{"hello systems world", "missing"}, false, "string: strContains miss"};
+  assertEqInt{strLastIndexOf{"ab_ab_ab", "ab"}, 6, "string: strLastIndexOf"};
+  assertEqStr{strRepeat{"xy", 3}, "xyxyxy", "string: strRepeat"};
+  assertEqStr{strPadLeft{"42", 5, "0"}, "00042", "string: strPadLeft"};
+  assertEqStr{strPadRight{"ok", 5, "."}, "ok...", "string: strPadRight"};
+  assertEqInt{strUtf8Len{"αβγ"}, 3, "string: strUtf8Len counts UTF-8 codepoints"};
+  assertEqInt{strByteAt{"ABC", 1}, 66, "string: strByteAt returns ASCII byte"};
+
+  sb := sbNew{};
+  sbAppend{sb, "item-"};
+  sbAppendInt{sb, 42};
+  sbAppend{sb, "-ok"};
+  assertEqInt{sbLen{sb}, 10, "sb: sbLen"};
+  assertEqStr{sbToStr{sb}, "item-42-ok", "sb: sbToStr"};
+  sbClear{sb};
+  assertEqInt{sbLen{sb}, 0, "sb: sbClear resets length"};
+  sbFree{sb};
+
+  println{"=== 2. Collections (HashMap, HashSet, Deque) ==="};
+  ms := mapStrNew{};
+  mapStrSet{ms, "lang", "DeduKt"};
+  mapStrSet{ms, "mode", "native"};
+  mapStrSet{ms, "lang", "DeduKt-Sys"};
+  assertEqInt{mapStrLen{ms}, 2, "mapStr: overwrite preserves count"};
+  assertEqBool{mapStrHas{ms, "lang"}, true, "mapStr: has existing key"};
+  assertEqStr{mapStrGet{ms, "lang"}, "DeduKt-Sys", "mapStr: updated value"};
+  assertEqInt{listLen{mapStrKeys{ms}}, 2, "mapStr: keys list length"};
+  assertEqBool{mapStrRemove{ms, "mode"}, true, "mapStr: remove returns true"};
+  assertEqBool{mapStrHas{ms, "mode"}, false, "mapStr: removed key absent"};
+  assertEqInt{mapStrLen{ms}, 1, "mapStr: length decremented"};
+  mapStrFree{ms};
+
+  mi := mapIntNew{};
+  mut k : Int := 0;
+  while (k < 40) {
+    mapIntSet{mi, strConcat{"k", intToStr{k}}, k * 10};
+    k <- k + 1;
+  };
+  assertEqInt{mapIntLen{mi}, 40, "mapInt: rehash preserves 40 entries"};
+  assertEqInt{mapIntGet{mi, "k39"}, 390, "mapInt: lookup after rehash"};
+  mapIntFree{mi};
+
+  st := setStrNew{};
+  setStrAdd{st, "alpha"};
+  setStrAdd{st, "beta"};
+  setStrAdd{st, "alpha"};
+  assertEqInt{setStrLen{st}, 2, "setStr: deduplicates entries"};
+  assertEqBool{setStrHas{st, "beta"}, true, "setStr: membership check"};
+  assertEqBool{setStrRemove{st, "beta"}, true, "setStr: remove"};
+  assertEqInt{setStrLen{st}, 1, "setStr: length after remove"};
+  setStrFree{st};
+
+  dq := dequeNew{};
+  dequePushBack{dq, 10};
+  dequePushBack{dq, 20};
+  dequePushFront{dq, 5};
+  assertEqInt{dequeLen{dq}, 3, "deque: len == 3"};
+  assertEqInt{dequePopFront{dq}, 5, "deque: popFront FIFO"};
+  assertEqInt{dequePopBack{dq}, 20, "deque: popBack LIFO"};
+  assertEqInt{dequePopFront{dq}, 10, "deque: final element"};
+  assertEqInt{dequeLen{dq}, 0, "deque: empty after pops"};
+  dequeFree{dq};
+
+  println{"=== 3. Safe Parsing, Formatting, Error & POSIX Regex ==="};
+  assertEqBool{parseIntOk{"-12345"}, true, "parse: valid int"};
+  assertEqBool{parseIntOk{"12abc"}, false, "parse: rejects trailing chars"};
+  assertEqBool{parseFloatOk{"3.14159"}, true, "parse: valid float"};
+  assertEqBool{parseFloatOk{"not-a-num"}, false, "parse: rejects invalid float"};
+  assertEqBool{parseBool{"true"}, true, "parse: parseBool true"};
+  assertEqBool{parseBool{"false"}, false, "parse: parseBool false"};
+  assertEqStr{intToHex{255}, "ff", "format: intToHex"};
+  assertEqStr{intToBin{10}, "1010", "format: intToBin"};
+  assertEqStr{floatFmt{3.14159, 2}, "3.14", "format: floatFmt"};
+  assertTrue{strLen{osStrError{2}} > 0, "error: osStrError(ENOENT) non-empty"};
+
+  assertEqBool{regexMatch{"^[a-z]+-[0-9]+$", "pkg-2026"}, true, "regex: match valid"};
+  assertEqBool{regexMatch{"^[a-z]+-[0-9]+$", "PKG-2026"}, false, "regex: reject mismatch"};
+  assertEqStr{regexFind{"[0-9]+", "v0.9.6-build42"}, "0", "regex: find first digits"};
+  assertEqStr{regexReplace{"[0-9]+", "a1b22c333", "#"}, "a#b#c#", "regex: replace all"};
+
+  println{"=== 4. Filesystem, Sys Info & First-Class Process Control ==="};
+  tf1 := tempFile{"dk_fs_"};
+  assertTrue{strLen{tf1} > 0 && fileExists{tf1}, "fs: tempFile creates unique file"};
+  writeFile{tf1, "fs-payload"};
+  tf2 := strConcat{tf1, ".copy"};
+  assertEqBool{copyFile{tf1, tf2}, true, "fs: copyFile succeeds"};
+  assertEqStr{readFile{tf2}, "fs-payload", "fs: copied content identical"};
+  assertEqBool{chmodFile{tf2, 420}, true, "fs: chmodFile 0644 succeeds"};
+  assertTrue{fileMtimeMs{tf2} > 0, "fs: fileMtimeMs positive"};
+  symPath := strConcat{tf1, ".link"};
+  assertEqBool{symlinkCreate{tf1, symPath}, true, "fs: symlinkCreate succeeds"};
+  assertEqStr{readLink{symPath}, tf1, "fs: readLink returns target"};
+  assertTrue{strLen{canonicalPath{symPath}} > 0, "fs: canonicalPath resolves symlink"};
+  removeFile{symPath};
+  removeFile{tf2};
+  removeFile{tf1};
+
+  assertTrue{strLen{hostname{}} > 0, "sys: hostname non-empty"};
+  assertTrue{uid{} >= 0 && gid{} >= 0, "sys: uid/gid valid"};
+  assertTrue{listLen{envKeys{}} > 0, "sys: envKeys enumerates environment"};
+  assertTrue{memTotalBytes{} > 0, "sys: memTotalBytes positive"};
+
+  mut pArgs := listEmptyStr{};
+  pArgs <- listPush{pArgs, "-c"};
+  pArgs <- listPush{pArgs, "exit 7"};
+  cpid := procSpawn{"sh", pArgs, ""};
+  assertTrue{cpid > 0, "process: procSpawn returns child PID"};
+  assertEqInt{procWait{cpid}, 7, "process: procWait captures exit status 7"};
+
+  mut sArgs := listEmptyStr{};
+  sArgs <- listPush{sArgs, "5"};
+  spid := procSpawn{"sleep", sArgs, ""};
+  assertTrue{spid > 0, "process: procSpawn sleep child"};
+  assertEqInt{procPoll{spid}, -2, "process: procPoll returns -2 while running"};
+  assertEqBool{procKill{spid, 9}, true, "process: procKill SIGKILL succeeds"};
+  assertTrue{procWait{spid} >= 128, "process: procWait reflects signal termination"};
+
+  println{"=== 5. Memory (Realloc, Compare, Aligned, mmap) & Sync (Sem, Cancel) ==="};
+  mut m1 := ptrAlloc{16};
+  ptrSet{m1, 65, 16};
+  m1 <- ptrRealloc{m1, 32};
+  assertEqInt{ptrReadU8{m1, 15}, 65, "memory: ptrRealloc preserves data"};
+  m2 := ptrAllocAligned{64, 64};
+  assertTrue{m2 != 0 && (m2 % 64) == 0, "memory: ptrAllocAligned 64-byte aligned"};
+  ptrSet{m2, 65, 16};
+  assertEqInt{ptrCompare{m1, m2, 16}, 0, "memory: ptrCompare equal buffers"};
+  ptrFree{m1};
+  ptrFree{m2};
+
+  mm := mmapAnon{4096};
+  assertTrue{mm != 0, "memory: mmapAnon maps 4096 bytes"};
+  ptrWriteI64{mm, 0, 123456789};
+  assertEqInt{ptrReadI64{mm, 0}, 123456789, "memory: mmapAnon read/write"};
+  assertEqBool{munmapMem{mm, 4096}, true, "memory: munmapMem unmaps cleanly"};
+
+  sem := semNew{1};
+  assertEqBool{semTryWait{sem}, true, "sync: semTryWait acquires permit"};
+  assertEqBool{semTryWait{sem}, false, "sync: semTryWait false when empty"};
+  semPost{sem};
+  semWait{sem};
+  semFree{sem};
+
+  ct := cancelNew{};
+  assertEqBool{cancelIsCancelled{ct}, false, "sync: cancel token initially false"};
+  cancelTrigger{ct};
+  assertEqBool{cancelIsCancelled{ct}, true, "sync: cancelTrigger sets true"};
+  cancelFree{ct};
+
+  println{"=== 6. Networking Extensions (Poll, HTTP POST, Unix Domain Sockets) ==="};
+  hsrv := tcpListen{"127.0.0.1", 0};
+  hport := tcpLocalPort{hsrv};
+  assertEqInt{sockPollRead{hsrv, 1}, 0, "net: sockPollRead timeout returns 0 when idle"};
+  hTask := taskSpawn{() -> Int := {
+    cfd := tcpAccept{hsrv};
+    req := tcpRecv{cfd, 1024};
+    mut resp := "HTTP/1.1 400 Bad\r\n\r\nNO";
+    if (strStartsWith{req, "POST /api HTTP/1.1"} && strContains{req, "X-Test: yes"} && strEndsWith{req, "hello=1"}) {
+      resp <- "HTTP/1.1 201 Created\r\n\r\nOK";
+    };
+    tcpSend{cfd, resp};
+    tcpClose{cfd};
+    return 1;
+  }};
+  postResp := httpRequest{"POST", "127.0.0.1", hport, "/api", "X-Test: yes", "hello=1"};
+  taskAwait{hTask};
+  tcpClose{hsrv};
+  assertTrue{strStartsWith{postResp, "HTTP/1.1 201 Created"}, "net: httpRequest POST with header & body"};
+
+  sockPath := pathJoin{tempDir{}, strConcat{"dk_unix_", strConcat{intToStr{pid{}}, ".sock"}}};
+  usrv := unixListen{sockPath};
+  assertTrue{usrv >= 0, "net: unixListen binds local IPC socket"};
+  uTask := taskSpawn{() -> Int := {
+    ucfd := unixAccept{usrv};
+    msg := tcpRecv{ucfd, 128};
+    tcpSend{ucfd, strConcat{"IPC:", msg}};
+    tcpClose{ucfd};
+    return 1;
+  }};
+  ucli := unixConnect{sockPath};
+  assertTrue{ucli >= 0, "net: unixConnect connects to IPC socket"};
+  assertEqBool{tcpSetTimeoutMs{ucli, 1000}, true, "net: tcpSetTimeoutMs configures timeout"};
+  tcpSend{ucli, "local"};
+  assertEqInt{sockPollRead{ucli, 500}, 1, "net: sockPollRead detects readable reply"};
+  uReply := tcpRecv{ucli, 128};
+  tcpClose{ucli};
+  taskAwait{uTask};
+  tcpClose{usrv};
+  removeFile{sockPath};
+  assertEqStr{uReply, "IPC:local", "net: Unix domain socket roundtrip"};
+
+  println{"=== 7. Data Interchange (Codec, JSON, CSV, Secure Random) ==="};
+  b64 := base64Encode{"DeduKt-Systems!"};
+  assertEqStr{b64, "RGVkdUt0LVN5c3RlbXMh", "codec: base64Encode"};
+  assertEqStr{base64Decode{b64}, "DeduKt-Systems!", "codec: base64Decode"};
+  hx := hexEncode{"Hi!"};
+  assertEqStr{hx, "486921", "codec: hexEncode"};
+  assertEqStr{hexDecode{hx}, "Hi!", "codec: hexDecode"};
+  ue := urlEncode{"a b&c=1"};
+  assertEqStr{ue, "a%20b%26c%3D1", "codec: urlEncode"};
+  assertEqStr{urlDecode{ue}, "a b&c=1", "codec: urlDecode"};
+
+  jdoc := "{\"name\":\"DeduKt\",\"port\":8080,\"ok\":true}";
+  assertEqBool{jsonHasKey{jdoc, "name"}, true, "json: jsonHasKey hit"};
+  assertEqBool{jsonHasKey{jdoc, "missing"}, false, "json: jsonHasKey miss"};
+  assertEqStr{jsonGetStr{jdoc, "name"}, "DeduKt", "json: jsonGetStr"};
+  assertEqInt{jsonGetInt{jdoc, "port"}, 8080, "json: jsonGetInt"};
+  assertEqBool{jsonGetBool{jdoc, "ok"}, true, "json: jsonGetBool"};
+  assertEqStr{jsonEscape{"a\"b\nc"}, "a\\\"b\\nc", "json: jsonEscape"};
+
+  cfields := csvParseLine{"alice,\"hello, world\",\"a\"\"b\",42"};
+  assertEqInt{listLen{cfields}, 4, "csv: csvParseLine field count"};
+  assertEqStr{listGet{cfields, 1}, "hello, world", "csv: quoted comma preserved"};
+  assertEqStr{listGet{cfields, 2}, "a\"b", "csv: escaped quote preserved"};
+  assertEqStr{csvFormatLine{cfields}, "alice,\"hello, world\",\"a\"\"b\",42", "csv: csvFormatLine roundtrip"};
+
+  rhex := secureRandomBytes{16};
+  assertEqInt{strLen{rhex}, 32, "random: secureRandomBytes(16) returns 32 hex chars"};
+  r1 := secureRandomInt{};
+  r2 := secureRandomInt{};
+  assertTrue{r1 != r2, "random: secureRandomInt produces distinct entropy"};
+
+  rc := testSummary{};
+  if (rc != 0) { exitProcess{rc}; };
+}

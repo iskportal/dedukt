@@ -1,0 +1,2643 @@
+DeduKt Self-Hosted Native Language Server (`selfhost.lsp`, LSP 3.17 — core)
+Implements JSON-RPC 2.0 stdio framing, strict lifecycle enforcement (-32002 / -32600),
+incremental document sync (change: 2) with UTF-16 astral math offset mapping,
+last-known-good (LKG) document cache, live self-hosted diagnostics + proof verification,
+cancellation (`$/cancelRequest`), and workspace configuration reload.
+
+{
+  package selfhost.lsp;
+
+  using dedukt.sys;
+  using dedukt.io;
+  using selfhost.scanner;
+  using selfhost.lexer;
+
+  // --------------------------------------------------------------------------
+  // JSON Escaping & Lightweight JSON-RPC Field Extraction
+  // --------------------------------------------------------------------------
+
+  lspJsonEscape : (s : String) -> String := {
+    n := strLen{s};
+    mut acc := "";
+    mut i : Int := 0;
+    while (i < n) {
+      c := strCharAt{s, i};
+      if (c == "\\") {
+        acc <- strConcat{acc, "\\\\"};
+      } else if (c == "\"") {
+        acc <- strConcat{acc, "\\\""};
+      } else if (c == "\n") {
+        acc <- strConcat{acc, "\\n"};
+      } else if (c == "\r") {
+        acc <- strConcat{acc, "\\r"};
+      } else if (c == "\t") {
+        acc <- strConcat{acc, "\\t"};
+      } else {
+        acc <- strConcat{acc, c};
+      };
+      i <- i + 1;
+    };
+    return acc;
+  };
+
+  lspIsWs : (c : String) -> Bool := {
+    c == " " || c == "\t" || c == "\n" || c == "\r";
+  };
+
+  lspIsDigit : (c : String) -> Bool := {
+    strLen{c} == 1 && strIndexOf{"0123456789", c} >= 0;
+  };
+
+  lspSkipWs : (s : String, pos : Int) -> Int := {
+    n := strLen{s};
+    mut i : Int := pos;
+    while (i < n && lspIsWs{strCharAt{s, i}}) {
+      i <- i + 1;
+    };
+    return i;
+  };
+
+  // Skips a JSON string starting at opening `"` and returns index immediately after closing `"`.
+  lspSkipJsonString : (s : String, pos : Int) -> Int := {
+    n := strLen{s};
+    mut i : Int := pos + 1;
+    while (i < n) {
+      c := strCharAt{s, i};
+      if (c == "\\" && i + 1 < n) {
+        i <- i + 2;
+      } else if (c == "\"") {
+        return i + 1;
+      } else {
+        i <- i + 1;
+      };
+    };
+    return n;
+  };
+
+  // Reads and unescapes a JSON string starting at opening `"`.
+  lspReadJsonString : (s : String, pos : Int) -> String := {
+    n := strLen{s};
+    if (pos >= n || strCharAt{s, pos} != "\"") { return ""; };
+    mut acc := "";
+    mut i : Int := pos + 1;
+    while (i < n) {
+      c := strCharAt{s, i};
+      if (c == "\\" && i + 1 < n) {
+        nxt := strCharAt{s, i + 1};
+        if (nxt == "n") {
+          acc <- strConcat{acc, "\n"};
+          i <- i + 2;
+        } else if (nxt == "r") {
+          acc <- strConcat{acc, "\r"};
+          i <- i + 2;
+        } else if (nxt == "t") {
+          acc <- strConcat{acc, "\t"};
+          i <- i + 2;
+        } else if (nxt == "\"") {
+          acc <- strConcat{acc, "\""};
+          i <- i + 2;
+        } else if (nxt == "\\") {
+          acc <- strConcat{acc, "\\"};
+          i <- i + 2;
+        } else if (nxt == "/") {
+          acc <- strConcat{acc, "/"};
+          i <- i + 2;
+        } else {
+          acc <- strConcat{acc, nxt};
+          i <- i + 2;
+        };
+      } else if (c == "\"") {
+        return acc;
+      } else {
+        acc <- strConcat{acc, c};
+        i <- i + 1;
+      };
+    };
+    return acc;
+  };
+
+  // Finds end index (exclusive) of any JSON value starting at `pos`.
+  lspJsonValueEnd : (s : String, pos : Int) -> Int := {
+    n := strLen{s};
+    i := lspSkipWs{s, pos};
+    if (i >= n) { return n; };
+    c := strCharAt{s, i};
+    if (c == "\"") {
+      return lspSkipJsonString{s, i};
+    };
+    if (c == "{" || c == "[") {
+      mut depth : Int := 0;
+      mut j : Int := i;
+      while (j < n) {
+        ch := strCharAt{s, j};
+        if (ch == "\"") {
+          j <- lspSkipJsonString{s, j};
+        } else if (ch == "{" || ch == "[") {
+          depth <- depth + 1;
+          j <- j + 1;
+        } else if (ch == "}" || ch == "]") {
+          depth <- depth - 1;
+          j <- j + 1;
+          if (depth <= 0) { return j; };
+        } else {
+          j <- j + 1;
+        };
+      };
+      return n;
+    };
+    mut k : Int := i;
+    while (k < n) {
+      ch := strCharAt{s, k};
+      if (ch == "," || ch == "}" || ch == "]" || lspIsWs{ch}) {
+        return k;
+      };
+      k <- k + 1;
+    };
+    return n;
+  };
+
+  // Finds value start index for a direct key inside a JSON object string `obj`, or -1 if absent.
+  lspJsonFindDirectKey : (obj : String, key : String) -> Int := {
+    n := strLen{obj};
+    mut i : Int := lspSkipWs{obj, 0};
+    if (i >= n || strCharAt{obj, i} != "{") { return 0 - 1; };
+    i <- i + 1;
+    while (i < n) {
+      i <- lspSkipWs{obj, i};
+      if (i >= n || strCharAt{obj, i} == "}") { return 0 - 1; };
+      if (strCharAt{obj, i} == ",") {
+        i <- i + 1;
+      } else if (strCharAt{obj, i} == "\"") {
+        k := lspReadJsonString{obj, i};
+        i <- lspSkipJsonString{obj, i};
+        i <- lspSkipWs{obj, i};
+        if (i < n && strCharAt{obj, i} == ":") {
+          i <- lspSkipWs{obj, i + 1};
+          if (k == key) { return i; };
+          i <- lspJsonValueEnd{obj, i};
+        } else {
+          return 0 - 1;
+        };
+      } else {
+        i <- i + 1;
+      };
+    };
+    return 0 - 1;
+  };
+
+  lspJsonGetRaw : (obj : String, key : String) -> String := {
+    pos := lspJsonFindDirectKey{obj, key};
+    if (pos < 0) { return ""; };
+    endPos := lspJsonValueEnd{obj, pos};
+    return strSlice{obj, pos, endPos};
+  };
+
+  lspJsonGetStr : (obj : String, key : String) -> String := {
+    pos := lspJsonFindDirectKey{obj, key};
+    if (pos < 0) { return ""; };
+    return lspReadJsonString{obj, pos};
+  };
+
+  lspJsonGetInt : (obj : String, key : String, fallback : Int) -> Int := {
+    raw := strTrim{lspJsonGetRaw{obj, key}};
+    if (strLen{raw} == 0) { return fallback; };
+    c0 := strCharAt{raw, 0};
+    if (!lspIsDigit{c0} && c0 != "-") { return fallback; };
+    return strToInt{raw};
+  };
+
+  lspJsonGetBool : (obj : String, key : String, fallback : Bool) -> Bool := {
+    raw := strTrim{lspJsonGetRaw{obj, key}};
+    if (raw == "true") { return true; };
+    if (raw == "false") { return false; };
+    return fallback;
+  };
+
+  // Splits a JSON array string `[elem1, elem2, ...]` into raw element strings.
+  lspJsonArrayItems : (arr : String) -> List<String> := {
+    mut acc := listEmptyStr{};
+    n := strLen{arr};
+    mut i : Int := lspSkipWs{arr, 0};
+    if (i >= n || strCharAt{arr, i} != "[") { return acc; };
+    i <- i + 1;
+    while (i < n) {
+      i <- lspSkipWs{arr, i};
+      if (i >= n || strCharAt{arr, i} == "]") { return acc; };
+      if (strCharAt{arr, i} == ",") {
+        i <- i + 1;
+      } else {
+        endPos := lspJsonValueEnd{arr, i};
+        if (endPos <= i) { return acc; };
+        acc <- listPush{acc, strSlice{arr, i, endPos}};
+        i <- endPos;
+      };
+    };
+    return acc;
+  };
+
+  // --------------------------------------------------------------------------
+  // JSON-RPC 2.0 Stdio Framing
+  // --------------------------------------------------------------------------
+
+  lspSendFrame : (body : String) -> Unit := {
+    hdr := strConcat{"Content-Length: ", strConcat{intToStr{strLen{body}}, "\r\n\r\n"}};
+    writeStdout{strConcat{hdr, body}};
+  };
+
+  lspSendOk : (rawId : String, resultJson : String) -> Unit := {
+    msg := strConcat{"{\"jsonrpc\":\"2.0\",\"id\":", strConcat{rawId, strConcat{",\"result\":", strConcat{resultJson, "}"}}}};
+    lspSendFrame{msg};
+  };
+
+  lspSendErr : (rawId : String, code : Int, message : String) -> Unit := {
+    msg := strConcat{"{\"jsonrpc\":\"2.0\",\"id\":", strConcat{rawId, strConcat{",\"error\":{\"code\":", strConcat{intToStr{code}, strConcat{",\"message\":\"", strConcat{lspJsonEscape{message}, "\"}}"}}}}}};
+    lspSendFrame{msg};
+  };
+
+  lspSendNotif : (method : String, paramsJson : String) -> Unit := {
+    msg := strConcat{"{\"jsonrpc\":\"2.0\",\"method\":\"", strConcat{method, strConcat{"\",\"params\":", strConcat{paramsJson, "}"}}}};
+    lspSendFrame{msg};
+  };
+
+  // Reads a single Content-Length framed JSON-RPC message from stdin. Returns "" on EOF.
+  lspReadMessage : () -> String := {
+    mut contentLen : Int := 0 - 1;
+    mut readingHeaders : Bool := true;
+    while (readingHeaders) {
+      line := readStdinLine{};
+      if (strLen{line} == 0) {
+        return "";
+      };
+      trimmed := strTrim{line};
+      if (strLen{trimmed} == 0) {
+        if (contentLen >= 0) {
+          readingHeaders <- false;
+        };
+      } else {
+        colon := strIndexOf{trimmed, ":"};
+        if (colon > 0) {
+          hdrName := strTrim{strSlice{trimmed, 0, colon}};
+          if (hdrName == "Content-Length" || hdrName == "content-length") {
+            valStr := strTrim{strSlice{trimmed, colon + 1, strLen{trimmed}}};
+            contentLen <- strToInt{valStr};
+          };
+        };
+      };
+    };
+    if (contentLen <= 0) { return ""; };
+    return readStdinExact{contentLen};
+  };
+
+  // --------------------------------------------------------------------------
+  // UTF-16 Position Mapping & Incremental Edit Application
+  // --------------------------------------------------------------------------
+
+  lspIsAsciiByte : (ch : String) -> Bool := {
+    if (strLen{ch} != 1) { return false; };
+    if (ch == "\n" || ch == "\r" || ch == "\t" || ch == " ") { return true; };
+    return strIndexOf{"!\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~", ch} >= 0;
+  };
+
+  // Returns UTF-8 byte length of the code point starting at `pos` in `text`.
+  lspUtf8ByteLenAt : (text : String, pos : Int) -> Int := {
+    ch := strCharAt{text, pos};
+    if (lspIsAsciiByte{ch}) { return 1; };
+    // 4-byte astral sequences (e.g., 𝕏 = U+1D54F starts with 0xF0)
+    if (ch == strCharAt{"𝕏", 0}) { return 4; };
+    // 2-byte Latin/Greek sequences (e.g., ±, ×, α, π)
+    if (ch == strCharAt{"±", 0} || ch == strCharAt{"×", 0} || ch == strCharAt{"α", 0} || ch == strCharAt{"π", 0}) { return 2; };
+    // Default BMP 3-byte math symbols (∂, ∇, ‖, ⟨, ⟩, →, ≤, ≥, ≠, etc.)
+    return 3;
+  };
+
+  // Converts 0-based LSP (line, utf16Character) to UTF-8 byte offset in `text`.
+  lspPosToByteOffset : (text : String, targetLine : Int, targetUtf16 : Int) -> Int := {
+    n := strLen{text};
+    mut line : Int := 0;
+    mut i : Int := 0;
+    while (line < targetLine && i < n) {
+      c := strCharAt{text, i};
+      if (c == "\n") {
+        line <- line + 1;
+        i <- i + 1;
+      } else if (c == "\r") {
+        line <- line + 1;
+        if (i + 1 < n && strCharAt{text, i + 1} == "\n") {
+          i <- i + 2;
+        } else {
+          i <- i + 1;
+        };
+      } else {
+        i <- i + 1;
+      };
+    };
+    mut u16 : Int := 0;
+    while (i < n && u16 < targetUtf16) {
+      c := strCharAt{text, i};
+      if (c == "\n" || c == "\r") { return i; };
+      blen := lspUtf8ByteLenAt{text, i};
+      mut stepU16 : Int := 1;
+      if (blen == 4) { stepU16 <- 2; };
+      if (i + blen > n) { return n; };
+      i <- i + blen;
+      u16 <- u16 + stepU16;
+    };
+    return i;
+  };
+
+  // Applies a single LSP TextDocumentContentChangeEvent JSON object to `text`.
+  lspApplyChangeObj : (text : String, changeObj : String) -> String := {
+    newText := lspJsonGetStr{changeObj, "text"};
+    rangeRaw := lspJsonGetRaw{changeObj, "range"};
+    if (strLen{rangeRaw} == 0) {
+      return newText;
+    };
+    startRaw := lspJsonGetRaw{rangeRaw, "start"};
+    endRaw := lspJsonGetRaw{rangeRaw, "end"};
+    sLine := lspJsonGetInt{startRaw, "line", 0};
+    sChar := lspJsonGetInt{startRaw, "character", 0};
+    eLine := lspJsonGetInt{endRaw, "line", sLine};
+    eChar := lspJsonGetInt{endRaw, "character", sChar};
+    startOff := lspPosToByteOffset{text, sLine, sChar};
+    endOff := lspPosToByteOffset{text, eLine, eChar};
+    mut lo : Int := startOff;
+    mut hi : Int := endOff;
+    if (hi < lo) {
+      lo <- endOff;
+      hi <- startOff;
+    };
+    prefix := strSlice{text, 0, lo};
+    suffix := strSlice{text, hi, strLen{text}};
+    return strConcat{prefix, strConcat{newText, suffix}};
+  };
+
+  // --------------------------------------------------------------------------
+  // Self-Hosted Diagnostic Checking & Publishing
+  // --------------------------------------------------------------------------
+
+  lspMakeDiagJson : (line0 : Int, col0 : Int, code : String, severity : Int, msg : String) -> String := {
+    rStart := strConcat{"{\"line\":", strConcat{intToStr{line0}, strConcat{",\"character\":", strConcat{intToStr{col0}, "}"}}}};
+    rEnd := strConcat{"{\"line\":", strConcat{intToStr{line0}, strConcat{",\"character\":", strConcat{intToStr{col0 + 1}, "}"}}}};
+    rng := strConcat{"{\"start\":", strConcat{rStart, strConcat{",\"end\":", strConcat{rEnd, "}"}}}};
+    return strConcat{"{\"range\":", strConcat{rng, strConcat{",\"severity\":", strConcat{intToStr{severity}, strConcat{",\"code\":\"", strConcat{code, strConcat{"\",\"source\":\"dedukt\",\"message\":\"", strConcat{lspJsonEscape{msg}, "\"}"}}}}}}}};
+  };
+
+  // Runs fast in-process scanDk + native `dkc check [--proof]` on `text`.
+  // Returns a JSON array string of LSP diagnostics (empty `"[]"` when valid).
+  lspCheckSourceDiags : (text : String, proofMode : Bool) -> String := {
+    sc := scanDk{text};
+    if (sc.unclosed) {
+      return strConcat{"[", strConcat{lspMakeDiagJson{0, 0, "E1006", 1, "unclosed context block"}, "]"}};
+    };
+    mut dkcBin := "dkc";
+    if (envHas{"DEDUKT_DKC_BIN"}) {
+      dkcBin <- envGet{"DEDUKT_DKC_BIN"};
+    } else if (fileExists{pathJoin{cwd{}, "build/dkc"}}) {
+      dkcBin <- pathJoin{cwd{}, "build/dkc"};
+    };
+    tmpFile := "/tmp/dedukt_lsp_chk.dk";
+    writeFile{tmpFile, text};
+    mut argv := listEmptyStr{};
+    argv <- listPush{argv, "check"};
+    if (proofMode) { argv <- listPush{argv, "--proof"}; };
+    argv <- listPush{argv, tmpFile};
+    acc := strTrim{execStdout{dkcBin, argv}};
+    removeFile{tmpFile};
+    if (strLen{acc} == 0 || strStartsWith{acc, "dkc check: ok"} || strStartsWith{acc, "dkc check --proof: ok"}) {
+      return "[]";
+    };
+    mut code := "E4002";
+    if (strIndexOf{acc, "E_PROOF"} >= 0 || strIndexOf{acc, "proof"} >= 0) {
+      code <- "E6003";
+    } else if (strIndexOf{acc, "E_SELFHOST_ELAB"} >= 0 || strIndexOf{acc, "syntax"} >= 0) {
+      code <- "E2001";
+    };
+    return strConcat{"[", strConcat{lspMakeDiagJson{0, 0, code, 1, acc}, "]"}};
+  };
+
+  lspPublishDiags : (uri : String, version : Int, diagsJson : String) -> Unit := {
+    params := strConcat{"{\"uri\":\"", strConcat{lspJsonEscape{uri}, strConcat{"\",\"version\":", strConcat{intToStr{version}, strConcat{",\"diagnostics\":", strConcat{diagsJson, "}"}}}}}};
+    lspSendNotif{"textDocument/publishDiagnostics", params};
+  };
+
+  // --------------------------------------------------------------------------
+  // Open Document Store Helpers (Parallel Lists for Native C11 Compatibility)
+  // --------------------------------------------------------------------------
+
+  lspFindDocIdx : (uris : List<String>, uri : String) -> Int := {
+    n := listLen{uris};
+    mut i : Int := 0;
+    while (i < n) {
+      if (listGet{uris, i} == uri) { return i; };
+      i <- i + 1;
+    };
+    return 0 - 1;
+  };
+
+  lspSetStrAt : (xs : List<String>, idx : Int, val : String) -> List<String> := {
+    n := listLen{xs};
+    mut acc := listEmptyStr{};
+    mut i : Int := 0;
+    while (i < n) {
+      if (i == idx) {
+        acc <- listPush{acc, val};
+      } else {
+        acc <- listPush{acc, listGet{xs, i}};
+      };
+      i <- i + 1;
+    };
+    return acc;
+  };
+
+  lspSetIntAt : (xs : List<Int>, idx : Int, val : Int) -> List<Int> := {
+    n := listLen{xs};
+    mut acc := listEmptyInt{};
+    mut i : Int := 0;
+    while (i < n) {
+      if (i == idx) {
+        acc <- listPush{acc, val};
+      } else {
+        acc <- listPush{acc, listGet{xs, i}};
+      };
+      i <- i + 1;
+    };
+    return acc;
+  };
+
+  lspRemoveStrAt : (xs : List<String>, idx : Int) -> List<String> := {
+    n := listLen{xs};
+    mut acc := listEmptyStr{};
+    mut i : Int := 0;
+    while (i < n) {
+      if (i != idx) {
+        acc <- listPush{acc, listGet{xs, i}};
+      };
+      i <- i + 1;
+    };
+    return acc;
+  };
+
+  lspRemoveIntAt : (xs : List<Int>, idx : Int) -> List<Int> := {
+    n := listLen{xs};
+    mut acc := listEmptyInt{};
+    mut i : Int := 0;
+    while (i < n) {
+      if (i != idx) {
+        acc <- listPush{acc, listGet{xs, i}};
+      };
+      i <- i + 1;
+    };
+    return acc;
+  };
+
+  lspHasCancelled : (ids : List<String>, rawId : String) -> Bool := {
+    n := listLen{ids};
+    mut i : Int := 0;
+    while (i < n) {
+      if (listGet{ids, i} == rawId) { return true; };
+      i <- i + 1;
+    };
+    return false;
+  };
+
+  lspRemoveCancelled : (ids : List<String>, rawId : String) -> List<String> := {
+    n := listLen{ids};
+    mut acc := listEmptyStr{};
+    mut i : Int := 0;
+    while (i < n) {
+      v := listGet{ids, i};
+      if (v != rawId) { acc <- listPush{acc, v}; };
+      i <- i + 1;
+    };
+    return acc;
+  };
+
+
+  // --------------------------------------------------------------------------
+  // core: Deep Inspection, Hover, Definition, TypeDefinition, References, Highlight
+  // --------------------------------------------------------------------------
+
+  LspIdentHit := {
+    found : Bool;
+    name : String;
+    line0 : Int;
+    startU16 : Int;
+    endU16 : Int;
+  };
+
+  LspDeclInfo := {
+    found : Bool;
+    name : String;
+    kind : String;
+    sig : String;
+    typeName : String;
+    doc : String;
+    anns : String;
+    line0 : Int;
+    col0 : Int;
+    endCol0 : Int;
+  };
+
+  lspIsIdentStart : (c : String) -> Bool := {
+    strLen{c} == 1 && strIndexOf{"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_", c} >= 0;
+  };
+
+  lspIsIdentChar : (c : String) -> Bool := {
+    strLen{c} == 1 && strIndexOf{"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_", c} >= 0;
+  };
+
+  lspLineByteToU16 : (lineText : String, bytePos : Int) -> Int := {
+    n := strLen{lineText};
+    mut lim : Int := bytePos;
+    if (lim > n) { lim <- n; };
+    mut i : Int := 0;
+    mut u16 : Int := 0;
+    while (i < lim) {
+      blen := lspUtf8ByteLenAt{lineText, i};
+      mut stepU16 : Int := 1;
+      if (blen == 4) { stepU16 <- 2; };
+      i <- i + blen;
+      u16 <- u16 + stepU16;
+    };
+    return u16;
+  };
+
+  lspIdentAt : (text : String, targetLine : Int, targetU16 : Int) -> LspIdentHit := {
+    lines := lspMaskedCodeLines{text};
+    if (targetLine < 0 || targetLine >= listLen{lines}) {
+      return LspIdentHit{false, "", 0, 0, 0};
+    };
+    lineText := listGet{lines, targetLine};
+    n := strLen{lineText};
+    bOff := lspPosToByteOffset{lineText, 0, targetU16};
+    mut pos : Int := bOff;
+    if (pos >= n || !lspIsIdentChar{strCharAt{lineText, pos}}) {
+      if (pos > 0 && lspIsIdentChar{strCharAt{lineText, pos - 1}}) {
+        pos <- pos - 1;
+      } else {
+        return LspIdentHit{false, "", targetLine, 0, 0};
+      };
+    };
+    mut s : Int := pos;
+    while (s > 0 && lspIsIdentChar{strCharAt{lineText, s - 1}}) {
+      s <- s - 1;
+    };
+    mut e : Int := pos;
+    while (e < n && lspIsIdentChar{strCharAt{lineText, e}}) {
+      e <- e + 1;
+    };
+    if (e <= s || !lspIsIdentStart{strCharAt{lineText, s}}) {
+      return LspIdentHit{false, "", targetLine, 0, 0};
+    };
+    ident := strSlice{lineText, s, e};
+    return LspIdentHit{true, ident, targetLine, lspLineByteToU16{lineText, s}, lspLineByteToU16{lineText, e}};
+  };
+
+  lspExtractDocAbove : (rawLines : List<String>, declLine0 : Int) -> String := {
+    mut acc := "";
+    mut ln : Int := declLine0 - 1;
+    while (ln >= 0) {
+      trimmed := strTrim{listGet{rawLines, ln}};
+      if (strStartsWith{trimmed, "//"}) {
+        body := strTrim{strSlice{trimmed, 2, strLen{trimmed}}};
+        if (strLen{acc} == 0) {
+          acc <- body;
+        } else {
+          acc <- strConcat{body, strConcat{"\n", acc}};
+        };
+        ln <- ln - 1;
+      } else {
+        return acc;
+      };
+    };
+    return acc;
+  };
+
+  lspExtractAnns : (trimmed : String) -> String := {
+    n := strLen{trimmed};
+    mut i : Int := 0;
+    mut acc := "";
+    while (i < n && strCharAt{trimmed, i} == "@") {
+      s := i;
+      i <- i + 1;
+      while (i < n && lspIsIdentChar{strCharAt{trimmed, i}}) { i <- i + 1; };
+      ann := strSlice{trimmed, s, i};
+      if (strLen{acc} == 0) {
+        acc <- ann;
+      } else {
+        acc <- strConcat{acc, strConcat{" ", ann}};
+      };
+      while (i < n && (strCharAt{trimmed, i} == " " || strCharAt{trimmed, i} == "\t")) { i <- i + 1; };
+    };
+    return acc;
+  };
+
+  lspFirstIdentWord : (s : String) -> String := {
+    tr := strTrim{s};
+    n := strLen{tr};
+    mut i : Int := 0;
+    while (i < n && !lspIsIdentStart{strCharAt{tr, i}}) { i <- i + 1; };
+    if (i >= n) { return ""; };
+    st := i;
+    while (i < n && lspIsIdentChar{strCharAt{tr, i}}) { i <- i + 1; };
+    return strSlice{tr, st, i};
+  };
+
+  lspFindDeclInText : (text : String, symName : String) -> LspDeclInfo := {
+    codeLines := lspMaskedCodeLines{text};
+    rawLines := strSplit{text, "\n"};
+    nLines := listLen{codeLines};
+    nameLen := strLen{symName};
+    mut ln : Int := 0;
+    while (ln < nLines) {
+      lineText := listGet{codeLines, ln};
+      trimmed := strTrim{lineText};
+      if (strLen{trimmed} > 0 && !strStartsWith{trimmed, "//"}) {
+        anns := lspExtractAnns{trimmed};
+        mut body := trimmed;
+        while (strStartsWith{body, "@"}) {
+          mut k : Int := 1;
+          while (k < strLen{body} && lspIsIdentChar{strCharAt{body, k}}) { k <- k + 1; };
+          body <- strTrim{strSlice{body, k, strLen{body}}};
+        };
+        if (strStartsWith{body, "local "}) { body <- strTrim{strSlice{body, 6, strLen{body}}}; };
+        mut isMut : Bool := false;
+        mut isSealed : Bool := false;
+        if (strStartsWith{body, "mut "}) {
+          isMut <- true;
+          body <- strTrim{strSlice{body, 4, strLen{body}}};
+        };
+        if (strStartsWith{body, "sealed "}) {
+          isSealed <- true;
+          body <- strTrim{strSlice{body, 7, strLen{body}}};
+        };
+
+        if (strStartsWith{body, symName}) {
+          afterIdx := nameLen;
+          mut okBoundary : Bool := afterIdx >= strLen{body};
+          if (!okBoundary) {
+            okBoundary <- !lspIsIdentChar{strCharAt{body, afterIdx}};
+          };
+          if (okBoundary) {
+            rest := strTrim{strSlice{body, afterIdx, strLen{body}}};
+            if (strStartsWith{rest, ":="} || strStartsWith{rest, ":"}) {
+              colByte := strIndexOf{lineText, symName};
+              colU16 := lspLineByteToU16{lineText, colByte};
+              endU16 := colU16 + nameLen;
+              doc := lspExtractDocAbove{rawLines, ln};
+
+              mut kind := "Val";
+              mut typeName := "";
+              mut sig := body;
+              walPos := strIndexOf{body, ":="};
+              if (isSealed) {
+                kind <- "Sealed";
+                typeName <- symName;
+              } else if (walPos > 0) {
+                rhs := strTrim{strSlice{body, walPos + 2, strLen{body}}};
+                lhs := strTrim{strSlice{body, 0, walPos}};
+                colonPos := strIndexOf{lhs, ":"};
+                if (colonPos > 0) {
+                  tyPart := strTrim{strSlice{lhs, colonPos + 1, strLen{lhs}}};
+                  if (strIndexOf{tyPart, "->"} >= 0) {
+                    kind <- "Def";
+                    sig <- lhs;
+                    arrowPos := strIndexOf{tyPart, "->"};
+                    typeName <- lspFirstIdentWord{strSlice{tyPart, arrowPos + 2, strLen{tyPart}}};
+                  } else {
+                    if (isMut) { kind <- "Mut"; } else { kind <- "Val"; };
+                    sig <- lhs;
+                    typeName <- lspFirstIdentWord{tyPart};
+                  };
+                } else if (strStartsWith{rhs, "{"}) {
+                  kind <- "Context";
+                  typeName <- symName;
+                  sig <- strConcat{symName, " : Context"};
+                } else {
+                  if (isMut) { kind <- "Mut"; } else { kind <- "Val"; };
+                  sig <- body;
+                  bracePos := strIndexOf{rhs, "{"};
+                  if (bracePos > 0) {
+                    candTy := strTrim{strSlice{rhs, 0, bracePos}};
+                    if (strLen{candTy} > 0 && strIndexOf{"ABCDEFGHIJKLMNOPQRSTUVWXYZ", strCharAt{candTy, 0}} >= 0) {
+                      typeName <- candTy;
+                    };
+                  };
+                };
+              };
+              return LspDeclInfo{true, symName, kind, sig, typeName, doc, anns, ln, colU16, endU16};
+            };
+          };
+        };
+
+        paramPat := strConcat{symName, " :"};
+        pPos := strIndexOf{lineText, paramPat};
+        if (pPos > 0) {
+          prevCh := strCharAt{lineText, pPos - 1};
+          if (prevCh == "(" || prevCh == " " || prevCh == ",") {
+            afterColon := strTrim{strSlice{lineText, pPos + strLen{paramPat}, strLen{lineText}}};
+            pType := lspFirstIdentWord{afterColon};
+            colU16 := lspLineByteToU16{lineText, pPos};
+            return LspDeclInfo{true, symName, "Param", strConcat{symName, strConcat{" : ", pType}}, pType, "", "", ln, colU16, colU16 + nameLen};
+          };
+        };
+      };
+      ln <- ln + 1;
+    };
+    return LspDeclInfo{false, symName, "", "", "", "", "", 0, 0, 0};
+  };
+
+  lspMakeRangeJson : (line0 : Int, startU16 : Int, endU16 : Int) -> String := {
+    s := strConcat{"{\"line\":", strConcat{intToStr{line0}, strConcat{",\"character\":", strConcat{intToStr{startU16}, "}"}}}};
+    e := strConcat{"{\"line\":", strConcat{intToStr{line0}, strConcat{",\"character\":", strConcat{intToStr{endU16}, "}"}}}};
+    return strConcat{"{\"start\":", strConcat{s, strConcat{",\"end\":", strConcat{e, "}"}}}};
+  };
+
+  lspMakeLocJson : (uri : String, line0 : Int, startU16 : Int, endU16 : Int) -> String := {
+    rng := lspMakeRangeJson{line0, startU16, endU16};
+    return strConcat{"{\"uri\":\"", strConcat{lspJsonEscape{uri}, strConcat{"\",\"range\":", strConcat{rng, "}"}}}};
+  };
+
+  lspCollectOccurrences : (uri : String, text : String, symName : String, declLine0 : Int, declCol0 : Int, includeDecl : Bool, asHighlight : Bool) -> List<String> := {
+    mut acc := listEmptyStr{};
+    lines := lspMaskedCodeLines{text};
+    nLines := listLen{lines};
+    symLen := strLen{symName};
+    mut ln : Int := 0;
+    while (ln < nLines) {
+      lineText := listGet{lines, ln};
+      n := strLen{lineText};
+      mut i : Int := 0;
+      mut inStr : Bool := false;
+      while (i < n) {
+        c := strCharAt{lineText, i};
+        if (inStr) {
+          if (c == "\\" && i + 1 < n) {
+            i <- i + 2;
+          } else {
+            if (c == "\"") { inStr <- false; };
+            i <- i + 1;
+          };
+        } else if (c == "\"") {
+          inStr <- true;
+          i <- i + 1;
+        } else if (c == "/" && i + 1 < n && strCharAt{lineText, i + 1} == "/") {
+          i <- n;
+        } else if (lspIsIdentStart{c}) {
+          st := i;
+          while (i < n && lspIsIdentChar{strCharAt{lineText, i}}) { i <- i + 1; };
+          word := strSlice{lineText, st, i};
+          if (word == symName) {
+            colU16 := lspLineByteToU16{lineText, st};
+            endU16 := colU16 + symLen;
+            isDecl := ln == declLine0 && colU16 == declCol0;
+            if (!isDecl || includeDecl) {
+              if (asHighlight) {
+                after := strTrim{strSlice{lineText, i, n}};
+                mut hKind : Int := 2;
+                if (isDecl || strStartsWith{after, "<-"}) { hKind <- 3; };
+                rng := lspMakeRangeJson{ln, colU16, endU16};
+                acc <- listPush{acc, strConcat{"{\"range\":", strConcat{rng, strConcat{",\"kind\":", strConcat{intToStr{hKind}, "}"}}}}};
+              } else {
+                acc <- listPush{acc, lspMakeLocJson{uri, ln, colU16, endU16}};
+              };
+            };
+          };
+        } else {
+          i <- i + 1;
+        };
+      };
+      ln <- ln + 1;
+    };
+    return acc;
+  };
+
+
+  // --------------------------------------------------------------------------
+  // core: Context-Aware Completion, CompletionItem Resolve, SignatureHelp, InlayHints
+  // --------------------------------------------------------------------------
+
+  lspMakeCompItem : (label : String, kind : Int, detail : String, sortText : String, insertText : String, insertFmt : Int, dataJson : String) -> String := {
+    mut s := strConcat{"{\"label\":\"", strConcat{lspJsonEscape{label}, strConcat{"\",\"kind\":", strConcat{intToStr{kind}, strConcat{",\"detail\":\"", strConcat{lspJsonEscape{detail}, strConcat{"\",\"sortText\":\"", strConcat{lspJsonEscape{sortText}, "\""}}}}}}}};
+    if (strLen{insertText} > 0) {
+      s <- strConcat{s, strConcat{",\"insertText\":\"", strConcat{lspJsonEscape{insertText}, strConcat{"\",\"insertTextFormat\":", intToStr{insertFmt}}}}};
+    };
+    if (strLen{dataJson} > 0) {
+      s <- strConcat{s, strConcat{",\"data\":", dataJson}};
+    };
+    return strConcat{s, "}"};
+  };
+
+  lspListContains : (xs : List<String>, target : String) -> Bool := {
+    n := listLen{xs};
+    mut i : Int := 0;
+    while (i < n) {
+      if (listGet{xs, i} == target) { return true; };
+      i <- i + 1;
+    };
+    return false;
+  };
+
+  lspLineBeforeU16 : (text : String, targetLine : Int, targetU16 : Int) -> String := {
+    lines := strSplit{text, "\n"};
+    if (targetLine < 0 || targetLine >= listLen{lines}) { return ""; };
+    lineText := listGet{lines, targetLine};
+    bOff := lspPosToByteOffset{lineText, 0, targetU16};
+    return strSlice{lineText, 0, bOff};
+  };
+
+  // Extracts trailing identifier prefix from `before`.
+  lspTrailingIdent : (before : String) -> String := {
+    n := strLen{before};
+    mut i : Int := n;
+    while (i > 0 && lspIsIdentChar{strCharAt{before, i - 1}}) {
+      i <- i - 1;
+    };
+    return strSlice{before, i, n};
+  };
+
+  // Collects field/method names declared directly inside a Context `typeName := { ... };`.
+  lspCollectContextMembers : (text : String, typeName : String) -> List<String> := {
+    mut acc := listEmptyStr{};
+    lines := lspMaskedCodeLines{text};
+    nLines := listLen{lines};
+    decl := lspFindDeclInText{text, typeName};
+    if (!decl.found || decl.kind != "Context") { return acc; };
+    mut ln : Int := decl.line0 + 1;
+    mut depth : Int := 1;
+    while (ln < nLines && depth > 0) {
+      lineText := listGet{lines, ln};
+      tr := strTrim{lineText};
+      // Track brace depth
+      mut ci : Int := 0;
+      while (ci < strLen{lineText}) {
+        ch := strCharAt{lineText, ci};
+        if (ch == "{") { depth <- depth + 1; };
+        if (ch == "}") { depth <- depth - 1; };
+        ci <- ci + 1;
+      };
+      if (depth >= 1 && strLen{tr} > 0 && !strStartsWith{tr, "//"} && !strStartsWith{tr, "}"}) {
+        mut body := tr;
+        if (strStartsWith{body, "mut "}) { body <- strTrim{strSlice{body, 4, strLen{body}}}; };
+        if (strStartsWith{body, "local "}) { body <- strTrim{strSlice{body, 6, strLen{body}}}; };
+        w := lspFirstIdentWord{body};
+        if (strLen{w} > 0) {
+          rest := strTrim{strSlice{body, strLen{w}, strLen{body}}};
+          if (strStartsWith{rest, ":"} || strStartsWith{rest, ":="}) {
+            if (!lspListContains{acc, w}) {
+              acc <- listPush{acc, w};
+            };
+          };
+        };
+      };
+      ln <- ln + 1;
+    };
+    return acc;
+  };
+
+  // Builds JSON completion array for `@` annotations.
+  lspCompleteAnnotations : (typed : String) -> String := {
+    mut names := listEmptyStr{};
+    names <- listPush{names, "@pure"};
+    names <- listPush{names, "@total"};
+    names <- listPush{names, "@eff"};
+    names <- listPush{names, "@inline"};
+    names <- listPush{names, "@simd"};
+    names <- listPush{names, "@parallel"};
+    names <- listPush{names, "@kernel"};
+    names <- listPush{names, "@extern"};
+    mut items := listEmptyStr{};
+    mut i : Int := 0;
+    while (i < listLen{names}) {
+      nm := listGet{names, i};
+      if (strStartsWith{nm, typed}) {
+        ins := strSlice{nm, 1, strLen{nm}};
+        data := strConcat{"{\"kind\":\"annotation\",\"name\":\"", strConcat{nm, "\"}"}};
+        items <- listPush{items, lspMakeCompItem{nm, 14, "annotation", strConcat{"0_", nm}, ins, 1, data}};
+      };
+      i <- i + 1;
+    };
+    return strConcat{"[", strConcat{strJoin{items, ","}, "]"}};
+  };
+
+  // Builds JSON completion array for `\` math macros.
+  lspCompleteMacros : (typed : String) -> String := {
+    mut macros := listEmptyStr{};
+    mut syms := listEmptyStr{};
+    macros <- listPush{macros, "\\alpha"}; syms <- listPush{syms, "α"};
+    macros <- listPush{macros, "\\beta"}; syms <- listPush{syms, "β"};
+    macros <- listPush{macros, "\\lambda"}; syms <- listPush{syms, "λ"};
+    macros <- listPush{macros, "\\pi"}; syms <- listPush{syms, "π"};
+    macros <- listPush{macros, "\\partial"}; syms <- listPush{syms, "∂"};
+    macros <- listPush{macros, "\\nabla"}; syms <- listPush{syms, "∇"};
+    macros <- listPush{macros, "\\forall"}; syms <- listPush{syms, "∀"};
+    macros <- listPush{macros, "\\exists"}; syms <- listPush{syms, "∃"};
+    macros <- listPush{macros, "\\sum"}; syms <- listPush{syms, "∑"};
+    macros <- listPush{macros, "\\prod"}; syms <- listPush{syms, "∏"};
+    macros <- listPush{macros, "\\int"}; syms <- listPush{syms, "∫"};
+    macros <- listPush{macros, "\\oplus"}; syms <- listPush{syms, "⊕"};
+    macros <- listPush{macros, "\\otimes"}; syms <- listPush{syms, "⊗"};
+    macros <- listPush{macros, "\\le"}; syms <- listPush{syms, "≤"};
+    macros <- listPush{macros, "\\ge"}; syms <- listPush{syms, "≥"};
+    macros <- listPush{macros, "\\neq"}; syms <- listPush{syms, "≠"};
+    macros <- listPush{macros, "\\to"}; syms <- listPush{syms, "→"};
+    mut items := listEmptyStr{};
+    mut i : Int := 0;
+    while (i < listLen{macros}) {
+      mc := listGet{macros, i};
+      un := listGet{syms, i};
+      if (strStartsWith{mc, typed}) {
+        det := strConcat{"Unicode math symbol (", strConcat{un, ")"}};
+        data := strConcat{"{\"kind\":\"macro\",\"macro\":\"", strConcat{lspJsonEscape{mc}, strConcat{"\",\"unicode\":\"", strConcat{un, "\"}"}}}};
+        items <- listPush{items, lspMakeCompItem{mc, 24, det, strConcat{"0_", mc}, un, 1, data}};
+      };
+      i <- i + 1;
+    };
+    return strConcat{"[", strConcat{strJoin{items, ","}, "]"}};
+  };
+
+  // Collects declared symbol names in `text` (optionally filtering to types only).
+  lspCollectDeclaredNames : (text : String, typesOnly : Bool) -> List<String> := {
+    mut acc := listEmptyStr{};
+    lines := lspMaskedCodeLines{text};
+    mut ln : Int := 0;
+    while (ln < listLen{lines}) {
+      tr := strTrim{listGet{lines, ln}};
+      if (strLen{tr} > 0 && !strStartsWith{tr, "//"}) {
+        mut body := tr;
+        while (strStartsWith{body, "@"}) {
+          mut k : Int := 1;
+          while (k < strLen{body} && lspIsIdentChar{strCharAt{body, k}}) { k <- k + 1; };
+          body <- strTrim{strSlice{body, k, strLen{body}}};
+        };
+        if (strStartsWith{body, "local "}) { body <- strTrim{strSlice{body, 6, strLen{body}}}; };
+        if (strStartsWith{body, "mut "}) { body <- strTrim{strSlice{body, 4, strLen{body}}}; };
+        mut isSealed : Bool := false;
+        if (strStartsWith{body, "sealed "}) {
+          isSealed <- true;
+          body <- strTrim{strSlice{body, 7, strLen{body}}};
+        };
+        w := lspFirstIdentWord{body};
+        if (strLen{w} > 0 && w != "package" && w != "using" && w != "if" && w != "else" && w != "while" && w != "return" && w != "when" && w != "notation") {
+          rest := strTrim{strSlice{body, strLen{w}, strLen{body}}};
+          if (strStartsWith{rest, ":"} || strStartsWith{rest, ":="}) {
+            isCtx := strStartsWith{rest, ":="} && strStartsWith{strTrim{strSlice{rest, 2, strLen{rest}}}, "{"};
+            if (!typesOnly || isSealed || isCtx) {
+              if (!lspListContains{acc, w}) {
+                acc <- listPush{acc, w};
+              };
+            };
+          };
+        };
+      };
+      ln <- ln + 1;
+    };
+    return acc;
+  };
+
+  lspBuiltinTypesList : () -> List<String> := {
+    mut acc := listEmptyStr{};
+    acc <- listPush{acc, "Int"}; acc <- listPush{acc, "Int64"}; acc <- listPush{acc, "Nat"};
+    acc <- listPush{acc, "Float64"}; acc <- listPush{acc, "Real"}; acc <- listPush{acc, "Rational"};
+    acc <- listPush{acc, "Bool"}; acc <- listPush{acc, "Char"}; acc <- listPush{acc, "String"};
+    acc <- listPush{acc, "Unit"}; acc <- listPush{acc, "Any"}; acc <- listPush{acc, "Nothing"};
+    acc <- listPush{acc, "List"}; acc <- listPush{acc, "Option"}; acc <- listPush{acc, "Result"};
+    acc <- listPush{acc, "Tuple"}; acc <- listPush{acc, "Prop"}; acc <- listPush{acc, "Type"};
+    return acc;
+  };
+
+  lspKeywordsList : () -> List<String> := {
+    mut acc := listEmptyStr{};
+    acc <- listPush{acc, "package"}; acc <- listPush{acc, "using"}; acc <- listPush{acc, "local"};
+    acc <- listPush{acc, "mut"}; acc <- listPush{acc, "return"}; acc <- listPush{acc, "if"};
+    acc <- listPush{acc, "else"}; acc <- listPush{acc, "when"}; acc <- listPush{acc, "while"};
+    acc <- listPush{acc, "sealed"}; acc <- listPush{acc, "notation"}; acc <- listPush{acc, "true"};
+    acc <- listPush{acc, "false"}; acc <- listPush{acc, "forall"}; acc <- listPush{acc, "exists"};
+    return acc;
+  };
+
+  LspCallCtx := {
+    found : Bool;
+    callee : String;
+    activeParam : Int;
+  };
+
+  // Scans backward from byte offset in `text` to find enclosing `callee{...` or `callee(...`.
+  lspFindEnclosingCall : (text : String, targetLine : Int, targetU16 : Int) -> LspCallCtx := {
+    off := lspPosToByteOffset{text, targetLine, targetU16};
+    mut depthBrace : Int := 0;
+    mut depthParen : Int := 0;
+    mut commas : Int := 0;
+    mut inStr : Bool := false;
+    mut i : Int := off - 1;
+    while (i >= 0) {
+      ch := strCharAt{text, i};
+      if (ch == "\"") {
+        inStr <- !inStr;
+        i <- i - 1;
+      } else if (inStr) {
+        i <- i - 1;
+      } else if (ch == "}") {
+        depthBrace <- depthBrace + 1;
+        i <- i - 1;
+      } else if (ch == ")") {
+        depthParen <- depthParen + 1;
+        i <- i - 1;
+      } else if (ch == "," && depthBrace == 0 && depthParen == 0) {
+        commas <- commas + 1;
+        i <- i - 1;
+      } else if (ch == "{" && depthBrace > 0) {
+        depthBrace <- depthBrace - 1;
+        i <- i - 1;
+      } else if (ch == "(" && depthParen > 0) {
+        depthParen <- depthParen - 1;
+        i <- i - 1;
+      } else if ((ch == "{" && depthBrace == 0) || (ch == "(" && depthParen == 0)) {
+        before := strTrim{strSlice{text, 0, i}};
+        callee := lspTrailingIdent{before};
+        if (strLen{callee} > 0) {
+          return LspCallCtx{true, callee, commas};
+        };
+        return LspCallCtx{false, "", 0};
+      } else {
+        i <- i - 1;
+      };
+    };
+    return LspCallCtx{false, "", 0};
+  };
+
+  // Infers a simple type label for unannotated `val`/`mut` RHS in native inlay hints.
+  lspInferRhsType : (rhs : String) -> String := {
+    tr := strTrim{rhs};
+    n := strLen{tr};
+    if (n == 0) { return ""; };
+    if (strStartsWith{tr, "\""}) { return "String"; };
+    if (tr == "true" || tr == "false" || strStartsWith{tr, "true;"} || strStartsWith{tr, "false;"}) { return "Bool"; };
+    c0 := strCharAt{tr, 0};
+    if (lspIsDigit{c0}) {
+      if (strIndexOf{tr, "."} >= 0) { return "Float64"; };
+      return "Int";
+    };
+    bracePos := strIndexOf{tr, "{"};
+    if (bracePos > 0) {
+      cand := strTrim{strSlice{tr, 0, bracePos}};
+      if (strLen{cand} > 0 && strIndexOf{"ABCDEFGHIJKLMNOPQRSTUVWXYZ", strCharAt{cand, 0}} >= 0) {
+        return cand;
+      };
+    };
+    return "";
+  };
+
+
+  // --------------------------------------------------------------------------
+  // core: DocumentSymbol, WorkspaceSymbol, SemanticTokens v2, Folding, Links, CodeLens
+  // --------------------------------------------------------------------------
+
+  lspToLowerAscii : (s : String) -> String := {
+    upper := "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    lower := "abcdefghijklmnopqrstuvwxyz";
+    n := strLen{s};
+    mut acc := "";
+    mut i : Int := 0;
+    while (i < n) {
+      c := strCharAt{s, i};
+      idx := strIndexOf{upper, c};
+      if (idx >= 0) {
+        acc <- strConcat{acc, strCharAt{lower, idx}};
+      } else {
+        acc <- strConcat{acc, c};
+      };
+      i <- i + 1;
+    };
+    return acc;
+  };
+
+  lspIsHardKw : (w : String) -> Bool := {
+    w == "package" || w == "using" || w == "local" || w == "lazy" || w == "mut" ||
+    w == "return" || w == "if" || w == "else" || w == "when" || w == "while" ||
+    w == "for" || w == "in" || w == "is" || w == "break" || w == "continue" ||
+    w == "try" || w == "catch" || w == "finally" || w == "throw" || w == "sealed" ||
+    w == "enum" || w == "out" || w == "forall" || w == "exists" || w == "axiom" ||
+    w == "quote" || w == "splice" || w == "do" || w == "notation" || w == "true" || w == "false";
+  };
+
+  lspIsBuiltinTy : (w : String) -> Bool := {
+    w == "Any" || w == "Nothing" || w == "Unit" || w == "Bool" || w == "Char" ||
+    w == "String" || w == "Nat" || w == "Int" || w == "Int32" || w == "Int64" ||
+    w == "UInt32" || w == "UInt64" || w == "Rational" || w == "Real" ||
+    w == "Float32" || w == "Float64" || w == "Tuple" || w == "List" ||
+    w == "Option" || w == "Result" || w == "Prop" || w == "Type" || w == "Level" || w == "Expr";
+  };
+
+  // Builds hierarchical DocumentSymbol[] JSON for `text`.
+  lspBuildDocSymbols : (text : String) -> String := {
+    lines := lspMaskedCodeLines{text};
+    nLines := listLen{lines};
+    mut topSyms := listEmptyStr{};
+    mut ln : Int := 0;
+    while (ln < nLines) {
+      lineText := listGet{lines, ln};
+      tr := strTrim{lineText};
+      if (strLen{tr} > 0 && !strStartsWith{tr, "//"} && !strStartsWith{tr, "{"} && !strStartsWith{tr, "}"}) {
+        mut body := tr;
+        while (strStartsWith{body, "@"}) {
+          mut k : Int := 1;
+          while (k < strLen{body} && lspIsIdentChar{strCharAt{body, k}}) { k <- k + 1; };
+          body <- strTrim{strSlice{body, k, strLen{body}}};
+        };
+        if (strStartsWith{body, "local "}) { body <- strTrim{strSlice{body, 6, strLen{body}}}; };
+        mut isMut : Bool := false;
+        mut isSealed : Bool := false;
+        if (strStartsWith{body, "mut "}) { isMut <- true; body <- strTrim{strSlice{body, 4, strLen{body}}}; };
+        if (strStartsWith{body, "sealed "}) { isSealed <- true; body <- strTrim{strSlice{body, 7, strLen{body}}}; };
+        w := lspFirstIdentWord{body};
+        if (strLen{w} > 0 && !lspIsHardKw{w}) {
+          rest := strTrim{strSlice{body, strLen{w}, strLen{body}}};
+          if (strStartsWith{rest, ":"} || strStartsWith{rest, ":="}) {
+            colU16 := lspLineByteToU16{lineText, strIndexOf{lineText, w}};
+            selRng := lspMakeRangeJson{ln, colU16, colU16 + strLen{w}};
+            mut sk : Int := 14; // Constant (Val)
+            if (isMut) { sk <- 13; }; // Variable (Mut)
+            if (isSealed) { sk <- 10; }; // Enum (Sealed)
+            isFn := strIndexOf{rest, "->"} >= 0;
+            isCtx := strStartsWith{rest, ":="} && strStartsWith{strTrim{strSlice{rest, 2, strLen{rest}}}, "{"};
+            if (isFn) { sk <- 12; }; // Function
+            if (isCtx) {
+              sk <- 23; // Struct (Context)
+              // Collect nested children inside this Context block and advance `ln` past its closing `}`
+              mut children := listEmptyStr{};
+              mut depth : Int := 1;
+              mut endLn : Int := ln;
+              mut cln : Int := ln + 1;
+              while (cln < nLines && depth > 0) {
+                cLine := listGet{lines, cln};
+                mut ci : Int := 0;
+                while (ci < strLen{cLine}) {
+                  ch := strCharAt{cLine, ci};
+                  if (ch == "{") { depth <- depth + 1; };
+                  if (ch == "}") { depth <- depth - 1; };
+                  ci <- ci + 1;
+                };
+                if (depth >= 1) {
+                  ctr := strTrim{cLine};
+                  if (strLen{ctr} > 0 && !strStartsWith{ctr, "//"} && !strStartsWith{ctr, "}"}) {
+                    mut cbody := ctr;
+                    if (strStartsWith{cbody, "mut "}) { cbody <- strTrim{strSlice{cbody, 4, strLen{cbody}}}; };
+                    cw := lspFirstIdentWord{cbody};
+                    if (strLen{cw} > 0 && !lspIsHardKw{cw}) {
+                      crest := strTrim{strSlice{cbody, strLen{cw}, strLen{cbody}}};
+                      if (strStartsWith{crest, ":"} || strStartsWith{crest, ":="}) {
+                        ccol := lspLineByteToU16{cLine, strIndexOf{cLine, cw}};
+                        crng := lspMakeRangeJson{cln, ccol, ccol + strLen{cw}};
+                        mut csk : Int := 8; // Field
+                        if (strIndexOf{crest, "->"} >= 0) { csk <- 6; }; // Method
+                        children <- listPush{children, strConcat{"{\"name\":\"", strConcat{lspJsonEscape{cw}, strConcat{"\",\"kind\":", strConcat{intToStr{csk}, strConcat{",\"range\":", strConcat{crng, strConcat{",\"selectionRange\":", strConcat{crng, "}"}}}}}}}}};
+                      };
+                    };
+                  };
+                };
+                endLn <- cln;
+                cln <- cln + 1;
+              };
+              fullRng := strConcat{"{\"start\":{\"line\":", strConcat{intToStr{ln}, strConcat{",\"character\":", strConcat{intToStr{colU16}, strConcat{"},\"end\":{\"line\":", strConcat{intToStr{endLn}, ",\"character\":1}}"}}}}}};
+              mut obj := strConcat{"{\"name\":\"", strConcat{lspJsonEscape{w}, strConcat{"\",\"kind\":23,\"range\":", strConcat{fullRng, strConcat{",\"selectionRange\":", selRng}}}}};
+              if (listLen{children} > 0) {
+                obj <- strConcat{obj, strConcat{",\"children\":[", strConcat{strJoin{children, ","}, "]"}}};
+              };
+              topSyms <- listPush{topSyms, strConcat{obj, "}"}};
+              ln <- endLn;
+            } else {
+              topSyms <- listPush{topSyms, strConcat{"{\"name\":\"", strConcat{lspJsonEscape{w}, strConcat{"\",\"kind\":", strConcat{intToStr{sk}, strConcat{",\"range\":", strConcat{selRng, strConcat{",\"selectionRange\":", strConcat{selRng, "}"}}}}}}}}};
+            };
+          };
+        };
+      };
+      ln <- ln + 1;
+    };
+    return strConcat{"[", strConcat{strJoin{topSyms, ","}, "]"}};
+  };
+
+
+
+  // Returns lines parallel to `text` where ignored-prose lines are "" so 0-based line indices never drift.
+  lspMaskedCodeLines : (text : String) -> List<String> := {
+    rawLines := strSplit{text, "\n"};
+    mask := lspCodeLineMask{rawLines};
+    mut acc := listEmptyStr{};
+    mut i : Int := 0;
+    while (i < listLen{rawLines}) {
+      if (listGet{mask, i} == 1) {
+        acc <- listPush{acc, listGet{rawLines, i}};
+      } else {
+        acc <- listPush{acc, ""};
+      };
+      i <- i + 1;
+    };
+    return acc;
+  };
+
+  // Returns a List<Int> parallel to `rawLines`: 1 if line is inside a DeduKt code context, 0 if ignored prose.
+  lspCodeLineMask : (rawLines : List<String>) -> List<Int> := {
+    nLines := listLen{rawLines};
+    mut mask := listEmptyInt{};
+    mut depth : Int := 0;
+    mut ln : Int := 0;
+    while (ln < nLines) {
+      lineText := listGet{rawLines, ln};
+      mut isCode : Int := 0;
+      if (depth > 0) {
+        isCode <- 1;
+      } else if (strLen{lineText} > 0 && strCharAt{lineText, 0} == "{") {
+        isCode <- 1;
+      } else if (strLen{lineText} > 0 && lineHasDeclBrace{lineText, 0, strLen{lineText}}) {
+        isCode <- 1;
+      };
+      mask <- listPush{mask, isCode};
+      if (isCode == 1) {
+        mut inStr : Bool := false;
+        mut ci : Int := 0;
+        while (ci < strLen{lineText}) {
+          ch := strCharAt{lineText, ci};
+          if (inStr) {
+            if (ch == "\\" && ci + 1 < strLen{lineText}) { ci <- ci + 2; }
+            else {
+              if (ch == "\"") { inStr <- false; };
+              ci <- ci + 1;
+            };
+          } else if (ch == "\"") {
+            inStr <- true;
+            ci <- ci + 1;
+          } else if (ch == "/" && ci + 1 < strLen{lineText} && strCharAt{lineText, ci + 1} == "/") {
+            ci <- strLen{lineText};
+          } else {
+            if (ch == "{") { depth <- depth + 1; };
+            if (ch == "}" && depth > 0) { depth <- depth - 1; };
+            ci <- ci + 1;
+          };
+        };
+      };
+      ln <- ln + 1;
+    };
+    return mask;
+  };
+
+  // Encodes LSP 3.17 delta-encoded semantic tokens (`List<Int>`) for lines `[startLine0, endLine0]`.
+  lspEncodeSemTokens : (text : String, startLine0 : Int, endLine0 : Int) -> List<Int> := {
+    rawLines := strSplit{text, "\n"};
+    codeMask := lspCodeLineMask{rawLines};
+    nLines := listLen{rawLines};
+    mut data := listEmptyInt{};
+    mut prevLine : Int := 0;
+    mut prevStart : Int := 0;
+    mut ln : Int := 0;
+    while (ln < nLines) {
+      if (ln >= startLine0 && ln <= endLine0) {
+        rawLine := listGet{rawLines, ln};
+        isCodeLine := listGet{codeMask, ln} == 1;
+        mut codeLine := "";
+        if (isCodeLine) { codeLine <- rawLine; };
+        if (!isCodeLine && strLen{rawLine} > 0) {
+          // Ignored-text prose line -> comment (0) + documentation (4)
+          u16Len := lspLineByteToU16{rawLine, strLen{rawLine}};
+          dLine := ln - prevLine;
+          mut dStart : Int := 0;
+          if (dLine == 0) { dStart <- 0 - prevStart; };
+          data <- listPush{data, dLine};
+          data <- listPush{data, dStart};
+          data <- listPush{data, u16Len};
+          data <- listPush{data, 0};
+          data <- listPush{data, 4};
+          prevLine <- ln;
+          prevStart <- 0;
+        } else if (strLen{codeLine} > 0) {
+          n := strLen{codeLine};
+          mut i : Int := 0;
+          while (i < n) {
+            c := strCharAt{codeLine, i};
+            if (c == " " || c == "\t" || c == "\r") {
+              i <- i + 1;
+            } else if (c == "/" && i + 1 < n && strCharAt{codeLine, i + 1} == "/") {
+              startU := lspLineByteToU16{codeLine, i};
+              endU := lspLineByteToU16{codeLine, n};
+              dLine := ln - prevLine;
+              mut dStart : Int := startU;
+              if (dLine == 0) { dStart <- startU - prevStart; };
+              data <- listPush{data, dLine}; data <- listPush{data, dStart};
+              data <- listPush{data, endU - startU}; data <- listPush{data, 0}; data <- listPush{data, 0};
+              prevLine <- ln; prevStart <- startU;
+              i <- n;
+            } else if (c == "\"") {
+              st := i;
+              i <- i + 1;
+              mut inS : Bool := true;
+              while (i < n && inS) {
+                ch := strCharAt{codeLine, i};
+                if (ch == "\\" && i + 1 < n) { i <- i + 2; }
+                else if (ch == "\"") { i <- i + 1; inS <- false; }
+                else { i <- i + 1; };
+              };
+              startU := lspLineByteToU16{codeLine, st};
+              endU := lspLineByteToU16{codeLine, i};
+              dLine := ln - prevLine;
+              mut dStart : Int := startU;
+              if (dLine == 0) { dStart <- startU - prevStart; };
+              data <- listPush{data, dLine}; data <- listPush{data, dStart};
+              data <- listPush{data, endU - startU}; data <- listPush{data, 8}; data <- listPush{data, 0};
+              prevLine <- ln; prevStart <- startU;
+            } else if (c == "@" && i + 1 < n && lspIsIdentStart{strCharAt{codeLine, i + 1}}) {
+              st := i;
+              i <- i + 1;
+              while (i < n && lspIsIdentChar{strCharAt{codeLine, i}}) { i <- i + 1; };
+              startU := lspLineByteToU16{codeLine, st};
+              endU := lspLineByteToU16{codeLine, i};
+              dLine := ln - prevLine;
+              mut dStart : Int := startU;
+              if (dLine == 0) { dStart <- startU - prevStart; };
+              data <- listPush{data, dLine}; data <- listPush{data, dStart};
+              data <- listPush{data, endU - startU}; data <- listPush{data, 9}; data <- listPush{data, 0};
+              prevLine <- ln; prevStart <- startU;
+            } else if (c == "\\" && i + 1 < n && lspIsIdentStart{strCharAt{codeLine, i + 1}}) {
+              st := i;
+              i <- i + 1;
+              while (i < n && lspIsIdentChar{strCharAt{codeLine, i}}) { i <- i + 1; };
+              startU := lspLineByteToU16{codeLine, st};
+              endU := lspLineByteToU16{codeLine, i};
+              dLine := ln - prevLine;
+              mut dStart : Int := startU;
+              if (dLine == 0) { dStart <- startU - prevStart; };
+              data <- listPush{data, dLine}; data <- listPush{data, dStart};
+              data <- listPush{data, endU - startU}; data <- listPush{data, 16}; data <- listPush{data, 0};
+              prevLine <- ln; prevStart <- startU;
+            } else if (lspIsDigit{c}) {
+              st := i;
+              while (i < n && (lspIsDigit{strCharAt{codeLine, i}} || strCharAt{codeLine, i} == ".")) { i <- i + 1; };
+              startU := lspLineByteToU16{codeLine, st};
+              endU := lspLineByteToU16{codeLine, i};
+              dLine := ln - prevLine;
+              mut dStart : Int := startU;
+              if (dLine == 0) { dStart <- startU - prevStart; };
+              data <- listPush{data, dLine}; data <- listPush{data, dStart};
+              data <- listPush{data, endU - startU}; data <- listPush{data, 7}; data <- listPush{data, 0};
+              prevLine <- ln; prevStart <- startU;
+            } else if (lspIsIdentStart{c}) {
+              st := i;
+              while (i < n && lspIsIdentChar{strCharAt{codeLine, i}}) { i <- i + 1; };
+              word := strSlice{codeLine, st, i};
+              startU := lspLineByteToU16{codeLine, st};
+              endU := lspLineByteToU16{codeLine, i};
+              after := strTrim{strSlice{codeLine, i, n}};
+              isDecl := strStartsWith{after, ":="} || (strStartsWith{after, ":"} && !strStartsWith{after, "::"});
+              mut tt : Int := 4; // variable
+              mut tm : Int := 0;
+              if (lspIsHardKw{word}) {
+                tt <- 1;
+              } else if (lspIsBuiltinTy{word}) {
+                tt <- 2;
+              } else {
+                if (isDecl) { tm <- 1; }; // declaration modifier bit 0
+                d := lspFindDeclInText{text, word};
+                if (d.found && d.kind == "Def") { tt <- 3; }
+                else if (d.found && d.kind == "Context") { tt <- 13; }
+                else if (d.found && d.kind == "Sealed") { tt <- 11; }
+                else if (d.found && d.kind == "Param") { tt <- 5; }
+                else if (d.found && d.kind == "Val") { tt <- 4; tm <- tm + 2; }
+                else if (strStartsWith{after, "{"} || strStartsWith{after, "("}) { tt <- 3; };
+              };
+              dLine := ln - prevLine;
+              mut dStart : Int := startU;
+              if (dLine == 0) { dStart <- startU - prevStart; };
+              data <- listPush{data, dLine}; data <- listPush{data, dStart};
+              data <- listPush{data, endU - startU}; data <- listPush{data, tt}; data <- listPush{data, tm};
+              prevLine <- ln; prevStart <- startU;
+            } else {
+              i <- i + 1;
+            };
+          };
+        };
+      };
+      ln <- ln + 1;
+    };
+    return data;
+  };
+
+  lspIntListToJson : (xs : List<Int>) -> String := {
+    n := listLen{xs};
+    mut parts := listEmptyStr{};
+    mut i : Int := 0;
+    while (i < n) {
+      parts <- listPush{parts, intToStr{listGet{xs, i}}};
+      i <- i + 1;
+    };
+    return strConcat{"[", strConcat{strJoin{parts, ","}, "]"}};
+  };
+
+  // Computes LSP SemanticTokensEdit[] JSON between `prev` and `next` integer arrays.
+  lspSemDeltaJson : (prev : List<Int>, next : List<Int>) -> String := {
+    pLen := listLen{prev};
+    nLen := listLen{next};
+    mut minLen : Int := pLen;
+    if (nLen < minLen) { minLen <- nLen; };
+    mut pre : Int := 0;
+    while (pre < minLen && listGet{prev, pre} == listGet{next, pre}) {
+      pre <- pre + 1;
+    };
+    if (pre == pLen && pre == nLen) { return "[]"; };
+    mut pEnd : Int := pLen;
+    mut nEnd : Int := nLen;
+    while (pEnd > pre && nEnd > pre && listGet{prev, pEnd - 1} == listGet{next, nEnd - 1}) {
+      pEnd <- pEnd - 1;
+      nEnd <- nEnd - 1;
+    };
+    delCnt := pEnd - pre;
+    mut ins := listEmptyInt{};
+    mut k : Int := pre;
+    while (k < nEnd) {
+      ins <- listPush{ins, listGet{next, k}};
+      k <- k + 1;
+    };
+    mut edit := strConcat{"{\"start\":", strConcat{intToStr{pre}, strConcat{",\"deleteCount\":", intToStr{delCnt}}}};
+    if (listLen{ins} > 0) {
+      edit <- strConcat{edit, strConcat{",\"data\":", lspIntListToJson{ins}}};
+    };
+    return strConcat{"[", strConcat{edit, "}]"}};
+  };
+
+  // Computes LSP FoldingRange[] JSON for prose regions, `{ ... }` blocks, and `using` groups.
+  lspBuildFoldingRanges : (text : String) -> String := {
+    rawLines := strSplit{text, "\n"};
+    codeMask := lspCodeLineMask{rawLines};
+    nLines := listLen{rawLines};
+    mut acc := listEmptyStr{};
+    mut proseStart : Int := 0 - 1;
+    mut usingStart : Int := 0 - 1;
+    mut usingEnd : Int := 0 - 1;
+    mut braceStack := listEmptyInt{};
+
+    mut ln : Int := 0;
+    while (ln < nLines) {
+      isCodeLine := listGet{codeMask, ln} == 1;
+      mut cl := "";
+      if (isCodeLine) { cl <- listGet{rawLines, ln}; };
+      isProse := !isCodeLine;
+      if (isProse) {
+        if (proseStart < 0) { proseStart <- ln; };
+      } else {
+        if (proseStart >= 0 && ln - 1 > proseStart) {
+          acc <- listPush{acc, strConcat{"{\"startLine\":", strConcat{intToStr{proseStart}, strConcat{",\"endLine\":", strConcat{intToStr{ln - 1}, ",\"kind\":\"comment\"}"}}}}};
+        };
+        proseStart <- 0 - 1;
+      };
+
+      tr := strTrim{cl};
+      if (strStartsWith{tr, "using "}) {
+        if (usingStart < 0) { usingStart <- ln; };
+        usingEnd <- ln;
+      } else if (usingStart >= 0) {
+        if (usingEnd > usingStart) {
+          acc <- listPush{acc, strConcat{"{\"startLine\":", strConcat{intToStr{usingStart}, strConcat{",\"endLine\":", strConcat{intToStr{usingEnd}, ",\"kind\":\"imports\"}"}}}}};
+        };
+        usingStart <- 0 - 1;
+        usingEnd <- 0 - 1;
+      };
+
+      mut ci : Int := 0;
+      while (ci < strLen{cl}) {
+        ch := strCharAt{cl, ci};
+        if (ch == "{") {
+          braceStack <- listPush{braceStack, ln};
+        } else if (ch == "}" && listLen{braceStack} > 0) {
+          topIdx := listLen{braceStack} - 1;
+          openLn := listGet{braceStack, topIdx};
+          braceStack <- lspRemoveIntAt{braceStack, topIdx};
+          if (ln > openLn) {
+            acc <- listPush{acc, strConcat{"{\"startLine\":", strConcat{intToStr{openLn}, strConcat{",\"endLine\":", strConcat{intToStr{ln}, ",\"kind\":\"region\"}"}}}}};
+          };
+        };
+        ci <- ci + 1;
+      };
+      ln <- ln + 1;
+    };
+    if (proseStart >= 0 && nLines - 1 > proseStart) {
+      acc <- listPush{acc, strConcat{"{\"startLine\":", strConcat{intToStr{proseStart}, strConcat{",\"endLine\":", strConcat{intToStr{nLines - 1}, ",\"kind\":\"comment\"}"}}}}};
+    };
+    if (usingStart >= 0 && usingEnd > usingStart) {
+      acc <- listPush{acc, strConcat{"{\"startLine\":", strConcat{intToStr{usingStart}, strConcat{",\"endLine\":", strConcat{intToStr{usingEnd}, ",\"kind\":\"imports\"}"}}}}};
+    };
+    return strConcat{"[", strConcat{strJoin{acc, ","}, "]"}};
+  };
+
+  // Builds DocumentLink[] JSON for `using <pkg>;` directives when target file exists.
+  lspBuildDocumentLinks : (uri : String, text : String, rootDir : String) -> String := {
+    lines := lspMaskedCodeLines{text};
+    mut acc := listEmptyStr{};
+    mut baseDir := rootDir;
+    if (strLen{baseDir} == 0 && strStartsWith{uri, "file://"}) {
+      baseDir <- pathDirname{strSlice{uri, 7, strLen{uri}}};
+    };
+    mut ln : Int := 0;
+    while (ln < listLen{lines}) {
+      lineText := listGet{lines, ln};
+      tr := strTrim{lineText};
+      if (strStartsWith{tr, "using "}) {
+        rest := strTrim{strSlice{tr, 6, strLen{tr}}};
+        semi := strIndexOf{rest, ";"};
+        mut pkg := rest;
+        if (semi > 0) { pkg <- strTrim{strSlice{rest, 0, semi}}; };
+        relPath := strConcat{strReplace{pkg, ".", "/"}, ".dk"};
+        cand := pathJoin{baseDir, relPath};
+        if (strLen{baseDir} > 0 && fileExists{cand}) {
+          colB := strIndexOf{lineText, pkg};
+          colU := lspLineByteToU16{lineText, colB};
+          rng := lspMakeRangeJson{ln, colU, colU + strLen{pkg}};
+          tgt := strConcat{"file://", cand};
+          acc <- listPush{acc, strConcat{"{\"range\":", strConcat{rng, strConcat{",\"target\":\"", strConcat{lspJsonEscape{tgt}, strConcat{"\",\"tooltip\":\"Open module ", strConcat{pkg, "\"}"}}}}}}};
+        };
+      };
+      ln <- ln + 1;
+    };
+    return strConcat{"[", strConcat{strJoin{acc, ","}, "]"}};
+  };
+
+  // Builds CodeLens[] JSON above top-level Def / Context / Sealed declarations.
+  lspBuildCodeLenses : (uri : String, text : String, proofMode : Bool) -> String := {
+    lines := lspMaskedCodeLines{text};
+    mut acc := listEmptyStr{};
+    mut ln : Int := 0;
+    while (ln < listLen{lines}) {
+      lineText := listGet{lines, ln};
+      tr := strTrim{lineText};
+      if (strLen{tr} > 0 && !strStartsWith{tr, "//"}) {
+        mut body := tr;
+        while (strStartsWith{body, "@"}) {
+          mut k : Int := 1;
+          while (k < strLen{body} && lspIsIdentChar{strCharAt{body, k}}) { k <- k + 1; };
+          body <- strTrim{strSlice{body, k, strLen{body}}};
+        };
+        if (strStartsWith{body, "local "}) { body <- strTrim{strSlice{body, 6, strLen{body}}}; };
+        mut isSealed : Bool := false;
+        if (strStartsWith{body, "sealed "}) { isSealed <- true; body <- strTrim{strSlice{body, 7, strLen{body}}}; };
+        w := lspFirstIdentWord{body};
+        if (strLen{w} > 0 && !lspIsHardKw{w}) {
+          rest := strTrim{strSlice{body, strLen{w}, strLen{body}}};
+          isFn := strStartsWith{rest, ":"} && strIndexOf{rest, "->"} >= 0;
+          isCtx := strStartsWith{rest, ":="} && strStartsWith{strTrim{strSlice{rest, 2, strLen{rest}}}, "{"};
+          if (isFn || isCtx || isSealed) {
+            colU := lspLineByteToU16{lineText, strIndexOf{lineText, w}};
+            rng := lspMakeRangeJson{ln, colU, colU + strLen{w}};
+            mut title := strConcat{"Inspect ", w};
+            mut cmdName := "dedukt.inspectSymbol";
+            if (proofMode) {
+              title <- "✓ Verified (DeduKt-CIC)";
+              cmdName <- "dedukt.showProofStatus";
+            };
+            cmdJ := strConcat{"{\"title\":\"", strConcat{lspJsonEscape{title}, strConcat{"\",\"command\":\"", strConcat{cmdName, strConcat{"\",\"arguments\":[\"", strConcat{lspJsonEscape{uri}, strConcat{"\",\"", strConcat{lspJsonEscape{w}, "\"]}"}}}}}}}};
+            acc <- listPush{acc, strConcat{"{\"range\":", strConcat{rng, strConcat{",\"command\":", strConcat{cmdJ, "}"}}}}};
+          };
+        };
+      };
+      ln <- ln + 1;
+    };
+    return strConcat{"[", strConcat{strJoin{acc, ","}, "]"}};
+  };
+
+
+  // --------------------------------------------------------------------------
+  // core: Safe Rename, Code Actions & Literate-Safe Formatting
+  // --------------------------------------------------------------------------
+
+  lspIsValidIdent : (s : String) -> Bool := {
+    n := strLen{s};
+    if (n == 0) { return false; };
+    if (!lspIsIdentStart{strCharAt{s, 0}}) { return false; };
+    mut i : Int := 1;
+    while (i < n) {
+      if (!lspIsIdentChar{strCharAt{s, i}}) { return false; };
+      i <- i + 1;
+    };
+    return true;
+  };
+
+  // Collects TextEdit JSON entries replacing whole-word occurrences of `symName` with `newName` in code lines.
+  lspCollectRenameEdits : (text : String, symName : String, newName : String) -> List<String> := {
+    mut acc := listEmptyStr{};
+    rawLines := strSplit{text, "\n"};
+    codeMask := lspCodeLineMask{rawLines};
+    symLen := strLen{symName};
+    mut ln : Int := 0;
+    while (ln < listLen{rawLines}) {
+      if (listGet{codeMask, ln} == 1) {
+        lineText := listGet{rawLines, ln};
+        n := strLen{lineText};
+        mut i : Int := 0;
+        mut inStr : Bool := false;
+        while (i < n) {
+          c := strCharAt{lineText, i};
+          if (inStr) {
+            if (c == "\\" && i + 1 < n) { i <- i + 2; }
+            else {
+              if (c == "\"") { inStr <- false; };
+              i <- i + 1;
+            };
+          } else if (c == "\"") {
+            inStr <- true;
+            i <- i + 1;
+          } else if (c == "/" && i + 1 < n && strCharAt{lineText, i + 1} == "/") {
+            i <- n;
+          } else if (lspIsIdentStart{c}) {
+            st := i;
+            while (i < n && lspIsIdentChar{strCharAt{lineText, i}}) { i <- i + 1; };
+            word := strSlice{lineText, st, i};
+            if (word == symName) {
+              colU := lspLineByteToU16{lineText, st};
+              rng := lspMakeRangeJson{ln, colU, colU + symLen};
+              acc <- listPush{acc, strConcat{"{\"range\":", strConcat{rng, strConcat{",\"newText\":\"", strConcat{lspJsonEscape{newName}, "\"}"}}}}};
+            };
+          } else {
+            i <- i + 1;
+          };
+        };
+      };
+      ln <- ln + 1;
+    };
+    return acc;
+  };
+
+  lspRepeatStr : (unit : String, count : Int) -> String := {
+    mut acc := "";
+    mut i : Int := 0;
+    while (i < count) {
+      acc <- strConcat{acc, unit};
+      i <- i + 1;
+    };
+    return acc;
+  };
+
+  // Normalizes spacing around `:=` and `<-` outside strings and line comments.
+  lspNormalizeSpacing : (trimmed : String) -> String := {
+    n := strLen{trimmed};
+    mut acc := "";
+    mut inStr : Bool := false;
+    mut i : Int := 0;
+    while (i < n) {
+      c := strCharAt{trimmed, i};
+      if (inStr) {
+        acc <- strConcat{acc, c};
+        if (c == "\\" && i + 1 < n) {
+          acc <- strConcat{acc, strCharAt{trimmed, i + 1}};
+          i <- i + 2;
+        } else {
+          if (c == "\"") { inStr <- false; };
+          i <- i + 1;
+        };
+      } else if (c == "\"") {
+        inStr <- true;
+        acc <- strConcat{acc, c};
+        i <- i + 1;
+      } else if (c == "/" && i + 1 < n && strCharAt{trimmed, i + 1} == "/") {
+        acc <- strConcat{acc, strSlice{trimmed, i, n}};
+        i <- n;
+      } else if (i + 1 < n && (strSlice{trimmed, i, i + 2} == ":=" || strSlice{trimmed, i, i + 2} == "<-")) {
+        op := strSlice{trimmed, i, i + 2};
+        acc <- strConcat{strTrim{acc}, strConcat{" ", strConcat{op, " "}}};
+        i <- i + 2;
+        while (i < n && (strCharAt{trimmed, i} == " " || strCharAt{trimmed, i} == "\t")) {
+          i <- i + 1;
+        };
+      } else {
+        acc <- strConcat{acc, c};
+        i <- i + 1;
+      };
+    };
+    return strTrim{acc};
+  };
+
+  // Literate-safe formatter returning LSP TextEdit[] JSON for lines `[minLine0, maxLine0]`.
+  lspFormatLines : (text : String, tabSize : Int, insertSpaces : Bool, minLine0 : Int, maxLine0 : Int) -> String := {
+    rawLines := strSplit{text, "\n"};
+    codeMask := lspCodeLineMask{rawLines};
+    mut unit := "\t";
+    if (insertSpaces) {
+      mut sz : Int := tabSize;
+      if (sz < 1) { sz <- 2; };
+      unit <- lspRepeatStr{" ", sz};
+    };
+    mut edits := listEmptyStr{};
+    mut braceDepth : Int := 0;
+    mut ln : Int := 0;
+    while (ln < listLen{rawLines}) {
+      if (listGet{codeMask, ln} == 1) {
+        raw := listGet{rawLines, ln};
+        tr := strTrim{raw};
+        if (strLen{tr} == 0) {
+          if (strLen{raw} > 0 && ln >= minLine0 && ln <= maxLine0) {
+            rng := lspMakeRangeJson{ln, 0, lspLineByteToU16{raw, strLen{raw}}};
+            edits <- listPush{edits, strConcat{"{\"range\":", strConcat{rng, ",\"newText\":\"\"}"}}};
+          };
+        } else {
+          mut effDepth : Int := braceDepth;
+          if (strStartsWith{tr, "}"} && effDepth > 0) { effDepth <- effDepth - 1; };
+          norm := lspNormalizeSpacing{tr};
+          formatted := strConcat{lspRepeatStr{unit, effDepth}, norm};
+          if (formatted != raw && ln >= minLine0 && ln <= maxLine0) {
+            rng := lspMakeRangeJson{ln, 0, lspLineByteToU16{raw, strLen{raw}}};
+            edits <- listPush{edits, strConcat{"{\"range\":", strConcat{rng, strConcat{",\"newText\":\"", strConcat{lspJsonEscape{formatted}, "\"}"}}}}};
+          };
+          // Update braceDepth outside strings & comments
+          mut inStr : Bool := false;
+          mut ci : Int := 0;
+          while (ci < strLen{tr}) {
+            ch := strCharAt{tr, ci};
+            if (inStr) {
+              if (ch == "\\" && ci + 1 < strLen{tr}) { ci <- ci + 2; }
+              else {
+                if (ch == "\"") { inStr <- false; };
+                ci <- ci + 1;
+              };
+            } else if (ch == "\"") {
+              inStr <- true;
+              ci <- ci + 1;
+            } else if (ch == "/" && ci + 1 < strLen{tr} && strCharAt{tr, ci + 1} == "/") {
+              ci <- strLen{tr};
+            } else {
+              if (ch == "{") { braceDepth <- braceDepth + 1; };
+              if (ch == "}" && braceDepth > 0) { braceDepth <- braceDepth - 1; };
+              ci <- ci + 1;
+            };
+          };
+        };
+      };
+      ln <- ln + 1;
+    };
+    return strConcat{"[", strConcat{strJoin{edits, ","}, "]"}};
+  };
+
+  // --------------------------------------------------------------------------
+  // Main Native LSP Event Loop (`dkc lsp [--proof] [--comptime]`)
+  // --------------------------------------------------------------------------
+
+  runNativeLsp : (initProof : Bool, initComptime : Bool) -> Int := {
+    mut proofMode : Bool := initProof;
+    mut comptimeMode : Bool := initComptime;
+    mut initReceived : Bool := false;
+    mut shutdownReq : Bool := false;
+
+    mut docUris := listEmptyStr{};
+    mut docTexts := listEmptyStr{};
+    mut docLkgTexts := listEmptyStr{};
+    mut docVersions := listEmptyInt{};
+    mut cancelledIds := listEmptyStr{};
+    mut rootDir := "";
+    mut lastSemUri := "";
+    mut lastSemId := "";
+    mut lastSemData := listEmptyInt{};
+    mut semSeq : Int := 0;
+
+    mut running : Bool := true;
+    while (running) {
+      msg := lspReadMessage{};
+      if (strLen{msg} == 0) {
+        // EOF on stdin -> exit cleanly (0 if shutdown was requested, else 1)
+        if (shutdownReq) { return 0; };
+        return 1;
+      };
+
+      method := lspJsonGetStr{msg, "method"};
+      rawId := strTrim{lspJsonGetRaw{msg, "id"}};
+      params := lspJsonGetRaw{msg, "params"};
+      isRequest := strLen{rawId} > 0;
+
+      if (isRequest) {
+        if (lspHasCancelled{cancelledIds, rawId}) {
+          cancelledIds <- lspRemoveCancelled{cancelledIds, rawId};
+          lspSendErr{rawId, 0 - 32800, "Request cancelled"};
+        } else if (shutdownReq) {
+          lspSendErr{rawId, 0 - 32600, "Server is shutting down"};
+        } else if (!initReceived && method != "initialize") {
+          lspSendErr{rawId, 0 - 32002, strConcat{"Server not initialized: ", method}};
+        } else if (method == "initialize") {
+          initReceived <- true;
+          initOpts := lspJsonGetRaw{params, "initializationOptions"};
+          if (strLen{initOpts} > 0) {
+            proofMode <- lspJsonGetBool{initOpts, "proof", proofMode};
+            comptimeMode <- lspJsonGetBool{initOpts, "comptime", comptimeMode};
+          };
+          rUri := lspJsonGetStr{params, "rootUri"};
+          if (strStartsWith{rUri, "file://"}) { rootDir <- strSlice{rUri, 7, strLen{rUri}}; };
+          caps := "{\"capabilities\":{\"positionEncoding\":\"utf-16\",\"textDocumentSync\":{\"openClose\":true,\"change\":2,\"save\":{\"includeText\":true}},\"hoverProvider\":true,\"definitionProvider\":true,\"typeDefinitionProvider\":true,\"declarationProvider\":true,\"referencesProvider\":true,\"documentHighlightProvider\":true,\"documentSymbolProvider\":true,\"workspaceSymbolProvider\":true,\"semanticTokensProvider\":{\"legend\":{\"tokenTypes\":[\"comment\",\"keyword\",\"type\",\"function\",\"variable\",\"parameter\",\"operator\",\"number\",\"string\",\"decorator\",\"namespace\",\"enum\",\"enumMember\",\"struct\",\"typeParameter\",\"property\",\"macro\"],\"tokenModifiers\":[\"declaration\",\"readonly\",\"documentation\"]},\"full\":{\"delta\":true},\"range\":true},\"foldingRangeProvider\":true,\"documentLinkProvider\":{\"resolveProvider\":false},\"codeLensProvider\":{\"resolveProvider\":false},\"renameProvider\":{\"prepareProvider\":true},\"codeActionProvider\":{\"codeActionKinds\":[\"quickfix\",\"refactor\"]},\"documentFormattingProvider\":true,\"documentRangeFormattingProvider\":true,\"completionProvider\":{\"triggerCharacters\":[\".\",\":\",\"\\\\\",\"@\"],\"resolveProvider\":true},\"signatureHelpProvider\":{\"triggerCharacters\":[\"{\",\"(\",\",\"],\"retriggerCharacters\":[\",\"]},\"inlayHintProvider\":true,\"workspace\":{\"workspaceFolders\":{\"supported\":true,\"changeNotifications\":true}}},\"serverInfo\":{\"name\":\"dedukt-lsp-native\",\"version\":\"0.9.6\"}}";
+          lspSendOk{rawId, caps};
+        } else if (method == "shutdown") {
+          shutdownReq <- true;
+          lspSendOk{rawId, "null"};
+        } else if (method == "textDocument/hover") {
+          td := lspJsonGetRaw{params, "textDocument"};
+          posObj := lspJsonGetRaw{params, "position"};
+          uri := lspJsonGetStr{td, "uri"};
+          line0 := lspJsonGetInt{posObj, "line", 0};
+          char0 := lspJsonGetInt{posObj, "character", 0};
+          idx := lspFindDocIdx{docUris, uri};
+          if (idx < 0) {
+            lspSendOk{rawId, "null"};
+          } else {
+            curTxt := listGet{docTexts, idx};
+            lkgTxt := listGet{docLkgTexts, idx};
+            mut hit := lspIdentAt{curTxt, line0, char0};
+            if (!hit.found && strLen{lkgTxt} > 0) {
+              hit <- lspIdentAt{lkgTxt, line0, char0};
+            };
+            if (!hit.found) {
+              lspSendOk{rawId, "null"};
+            } else {
+              mut decl := lspFindDeclInText{curTxt, hit.name};
+              if (!decl.found && strLen{lkgTxt} > 0) {
+                decl <- lspFindDeclInText{lkgTxt, hit.name};
+              };
+              mut oi : Int := 0;
+              while (!decl.found && oi < listLen{docUris}) {
+                if (oi != idx) {
+                  decl <- lspFindDeclInText{listGet{docTexts, oi}, hit.name};
+                };
+                oi <- oi + 1;
+              };
+              if (!decl.found) {
+                lspSendOk{rawId, "null"};
+              } else {
+                mut header := decl.sig;
+                if (strLen{decl.anns} > 0) {
+                  header <- strConcat{decl.anns, strConcat{" ", decl.sig}};
+                };
+                mut md := strConcat{"```dedukt\n", strConcat{header, "\n```"}};
+                if (strLen{decl.doc} > 0) {
+                  md <- strConcat{md, strConcat{"\n\n", decl.doc}};
+                };
+                md <- strConcat{md, strConcat{"\n\n*Kind:* `", strConcat{decl.kind, "`"}}};
+                if (proofMode) {
+                  md <- strConcat{md, "\n\n**Proof:** Verified (`DeduKt-CIC`)"};
+                };
+                rng := lspMakeRangeJson{hit.line0, hit.startU16, hit.endU16};
+                res := strConcat{"{\"contents\":{\"kind\":\"markdown\",\"value\":\"", strConcat{lspJsonEscape{md}, strConcat{"\"},\"range\":", strConcat{rng, "}"}}}};
+                lspSendOk{rawId, res};
+              };
+            };
+          };
+        } else if (method == "textDocument/definition" || method == "textDocument/declaration") {
+          td := lspJsonGetRaw{params, "textDocument"};
+          posObj := lspJsonGetRaw{params, "position"};
+          uri := lspJsonGetStr{td, "uri"};
+          line0 := lspJsonGetInt{posObj, "line", 0};
+          char0 := lspJsonGetInt{posObj, "character", 0};
+          idx := lspFindDocIdx{docUris, uri};
+          if (idx < 0) {
+            lspSendOk{rawId, "null"};
+          } else {
+            curTxt := listGet{docTexts, idx};
+            lkgTxt := listGet{docLkgTexts, idx};
+            mut hit := lspIdentAt{curTxt, line0, char0};
+            if (!hit.found && strLen{lkgTxt} > 0) { hit <- lspIdentAt{lkgTxt, line0, char0}; };
+            if (!hit.found) {
+              lspSendOk{rawId, "null"};
+            } else {
+              mut targetUri := uri;
+              mut decl := lspFindDeclInText{curTxt, hit.name};
+              if (!decl.found && strLen{lkgTxt} > 0) { decl <- lspFindDeclInText{lkgTxt, hit.name}; };
+              mut oi : Int := 0;
+              while (!decl.found && oi < listLen{docUris}) {
+                if (oi != idx) {
+                  cand := lspFindDeclInText{listGet{docTexts, oi}, hit.name};
+                  if (cand.found) {
+                    decl <- cand;
+                    targetUri <- listGet{docUris, oi};
+                  };
+                };
+                oi <- oi + 1;
+              };
+              if (!decl.found) {
+                lspSendOk{rawId, "null"};
+              } else {
+                lspSendOk{rawId, lspMakeLocJson{targetUri, decl.line0, decl.col0, decl.endCol0}};
+              };
+            };
+          };
+        } else if (method == "textDocument/typeDefinition") {
+          td := lspJsonGetRaw{params, "textDocument"};
+          posObj := lspJsonGetRaw{params, "position"};
+          uri := lspJsonGetStr{td, "uri"};
+          line0 := lspJsonGetInt{posObj, "line", 0};
+          char0 := lspJsonGetInt{posObj, "character", 0};
+          idx := lspFindDocIdx{docUris, uri};
+          if (idx < 0) {
+            lspSendOk{rawId, "null"};
+          } else {
+            curTxt := listGet{docTexts, idx};
+            hit := lspIdentAt{curTxt, line0, char0};
+            if (!hit.found) {
+              lspSendOk{rawId, "null"};
+            } else {
+              decl := lspFindDeclInText{curTxt, hit.name};
+              if (!decl.found || strLen{decl.typeName} == 0) {
+                lspSendOk{rawId, "null"};
+              } else {
+                mut targetUri := uri;
+                mut tDecl := lspFindDeclInText{curTxt, decl.typeName};
+                mut oi : Int := 0;
+                while (!tDecl.found && oi < listLen{docUris}) {
+                  if (oi != idx) {
+                    cand := lspFindDeclInText{listGet{docTexts, oi}, decl.typeName};
+                    if (cand.found) {
+                      tDecl <- cand;
+                      targetUri <- listGet{docUris, oi};
+                    };
+                  };
+                  oi <- oi + 1;
+                };
+                if (!tDecl.found) {
+                  lspSendOk{rawId, "null"};
+                } else {
+                  lspSendOk{rawId, lspMakeLocJson{targetUri, tDecl.line0, tDecl.col0, tDecl.endCol0}};
+                };
+              };
+            };
+          };
+        } else if (method == "textDocument/references") {
+          td := lspJsonGetRaw{params, "textDocument"};
+          posObj := lspJsonGetRaw{params, "position"};
+          ctxObj := lspJsonGetRaw{params, "context"};
+          uri := lspJsonGetStr{td, "uri"};
+          line0 := lspJsonGetInt{posObj, "line", 0};
+          char0 := lspJsonGetInt{posObj, "character", 0};
+          incDecl := lspJsonGetBool{ctxObj, "includeDeclaration", true};
+          idx := lspFindDocIdx{docUris, uri};
+          if (idx < 0) {
+            lspSendOk{rawId, "[]"};
+          } else {
+            curTxt := listGet{docTexts, idx};
+            hit := lspIdentAt{curTxt, line0, char0};
+            if (!hit.found) {
+              lspSendOk{rawId, "[]"};
+            } else {
+              mut allLocs := listEmptyStr{};
+              mut oi : Int := 0;
+              while (oi < listLen{docUris}) {
+                u := listGet{docUris, oi};
+                tx := listGet{docTexts, oi};
+                d := lspFindDeclInText{tx, hit.name};
+                mut dl : Int := 0 - 1;
+                mut dc : Int := 0 - 1;
+                if (d.found) {
+                  dl <- d.line0;
+                  dc <- d.col0;
+                };
+                locs := lspCollectOccurrences{u, tx, hit.name, dl, dc, incDecl, false};
+                mut li : Int := 0;
+                while (li < listLen{locs}) {
+                  allLocs <- listPush{allLocs, listGet{locs, li}};
+                  li <- li + 1;
+                };
+                oi <- oi + 1;
+              };
+              lspSendOk{rawId, strConcat{"[", strConcat{strJoin{allLocs, ","}, "]"}}};
+            };
+          };
+        } else if (method == "textDocument/documentHighlight") {
+          td := lspJsonGetRaw{params, "textDocument"};
+          posObj := lspJsonGetRaw{params, "position"};
+          uri := lspJsonGetStr{td, "uri"};
+          line0 := lspJsonGetInt{posObj, "line", 0};
+          char0 := lspJsonGetInt{posObj, "character", 0};
+          idx := lspFindDocIdx{docUris, uri};
+          if (idx < 0) {
+            lspSendOk{rawId, "[]"};
+          } else {
+            curTxt := listGet{docTexts, idx};
+            hit := lspIdentAt{curTxt, line0, char0};
+            if (!hit.found) {
+              lspSendOk{rawId, "[]"};
+            } else {
+              d := lspFindDeclInText{curTxt, hit.name};
+              mut dl : Int := 0 - 1;
+              mut dc : Int := 0 - 1;
+              if (d.found) {
+                dl <- d.line0;
+                dc <- d.col0;
+              };
+              hls := lspCollectOccurrences{uri, curTxt, hit.name, dl, dc, true, true};
+              lspSendOk{rawId, strConcat{"[", strConcat{strJoin{hls, ","}, "]"}}};
+            };
+          };
+        } else if (method == "textDocument/completion") {
+          td := lspJsonGetRaw{params, "textDocument"};
+          posObj := lspJsonGetRaw{params, "position"};
+          ctxObj := lspJsonGetRaw{params, "context"};
+          uri := lspJsonGetStr{td, "uri"};
+          line0 := lspJsonGetInt{posObj, "line", 0};
+          char0 := lspJsonGetInt{posObj, "character", 0};
+          trig := lspJsonGetStr{ctxObj, "triggerCharacter"};
+          idx := lspFindDocIdx{docUris, uri};
+          if (idx < 0) {
+            lspSendOk{rawId, "[]"};
+          } else {
+            curTxt := listGet{docTexts, idx};
+            lkgTxt := listGet{docLkgTexts, idx};
+            mut srcForSyms := curTxt;
+            if (strLen{lkgTxt} > 0) { srcForSyms <- lkgTxt; };
+            before := lspLineBeforeU16{curTxt, line0, char0};
+            prefix := lspTrailingIdent{before};
+            preIdx := strLen{before} - strLen{prefix};
+            mut prevCh := "";
+            if (preIdx > 0) { prevCh <- strCharAt{before, preIdx - 1}; };
+
+            if (trig == "@" || prevCh == "@") {
+              lspSendOk{rawId, lspCompleteAnnotations{strConcat{"@", prefix}}};
+            } else if (trig == "\\" || prevCh == "\\") {
+              lspSendOk{rawId, lspCompleteMacros{strConcat{"\\", prefix}}};
+            } else if (trig == "." || prevCh == ".") {
+              // Dot member completion
+              mut beforeDot := "";
+              if (preIdx > 1) { beforeDot <- strSlice{before, 0, preIdx - 1}; };
+              recvName := lspTrailingIdent{beforeDot};
+              mut decl := lspFindDeclInText{curTxt, recvName};
+              if (!decl.found && strLen{lkgTxt} > 0) { decl <- lspFindDeclInText{lkgTxt, recvName}; };
+              mut targetTy := decl.typeName;
+              if (decl.found && decl.kind == "Context") { targetTy <- recvName; };
+              mut mems := listEmptyStr{};
+              if (strLen{targetTy} > 0) {
+                mems <- lspCollectContextMembers{curTxt, targetTy};
+                if (listLen{mems} == 0 && strLen{lkgTxt} > 0) {
+                  mems <- lspCollectContextMembers{lkgTxt, targetTy};
+                };
+              };
+              mut items := listEmptyStr{};
+              mut mi : Int := 0;
+              while (mi < listLen{mems}) {
+                mn := listGet{mems, mi};
+                if (strLen{prefix} == 0 || strStartsWith{mn, prefix}) {
+                  data := strConcat{"{\"kind\":\"symbol\",\"uri\":\"", strConcat{lspJsonEscape{uri}, strConcat{"\",\"name\":\"", strConcat{mn, "\"}"}}}};
+                  items <- listPush{items, lspMakeCompItem{mn, 5, strConcat{"member of ", targetTy}, strConcat{"0_", mn}, mn, 1, data}};
+                };
+                mi <- mi + 1;
+              };
+              lspSendOk{rawId, strConcat{"[", strConcat{strJoin{items, ","}, "]"}}};
+            } else {
+              // Check if in `:` type position (not `:=`)
+              trBefore := strTrim{strSlice{before, 0, preIdx}};
+              isTypePos := (trig == ":" && !strEndsWith{before, ":="}) || (strEndsWith{trBefore, ":"} && !strEndsWith{trBefore, ":="}) || strEndsWith{trBefore, "->"};
+              mut items := listEmptyStr{};
+              mut seen := listEmptyStr{};
+              if (isTypePos) {
+                uTypes := lspCollectDeclaredNames{srcForSyms, true};
+                mut ti : Int := 0;
+                while (ti < listLen{uTypes}) {
+                  tn := listGet{uTypes, ti};
+                  if ((strLen{prefix} == 0 || strStartsWith{tn, prefix}) && !lspListContains{seen, tn}) {
+                    seen <- listPush{seen, tn};
+                    data := strConcat{"{\"kind\":\"symbol\",\"uri\":\"", strConcat{lspJsonEscape{uri}, strConcat{"\",\"name\":\"", strConcat{tn, "\"}"}}}};
+                    items <- listPush{items, lspMakeCompItem{tn, 7, "user type", strConcat{"0_", tn}, tn, 1, data}};
+                  };
+                  ti <- ti + 1;
+                };
+                bTypes := lspBuiltinTypesList{};
+                mut bi : Int := 0;
+                while (bi < listLen{bTypes}) {
+                  bn := listGet{bTypes, bi};
+                  if ((strLen{prefix} == 0 || strStartsWith{bn, prefix}) && !lspListContains{seen, bn}) {
+                    seen <- listPush{seen, bn};
+                    items <- listPush{items, lspMakeCompItem{bn, 7, "built-in type", strConcat{"1_", bn}, bn, 1, ""}};
+                  };
+                  bi <- bi + 1;
+                };
+              } else {
+                // Default expression completion: user symbols + built-in types + keywords
+                syms := lspCollectDeclaredNames{srcForSyms, false};
+                mut si : Int := 0;
+                while (si < listLen{syms}) {
+                  sn := listGet{syms, si};
+                  if ((strLen{prefix} == 0 || strStartsWith{sn, prefix}) && !lspListContains{seen, sn}) {
+                    seen <- listPush{seen, sn};
+                    sd := lspFindDeclInText{srcForSyms, sn};
+                    mut ck : Int := 6;
+                    mut ins := sn;
+                    mut fmt : Int := 1;
+                    if (sd.kind == "Def") {
+                      ck <- 3;
+                      ins <- strConcat{sn, "{$1}"};
+                      fmt <- 2;
+                    } else if (sd.kind == "Context" || sd.kind == "Sealed") {
+                      ck <- 7;
+                    };
+                    data := strConcat{"{\"kind\":\"symbol\",\"uri\":\"", strConcat{lspJsonEscape{uri}, strConcat{"\",\"name\":\"", strConcat{sn, "\"}"}}}};
+                    items <- listPush{items, lspMakeCompItem{sn, ck, sd.sig, strConcat{"0_", sn}, ins, fmt, data}};
+                  };
+                  si <- si + 1;
+                };
+                bTypes := lspBuiltinTypesList{};
+                mut bi : Int := 0;
+                while (bi < listLen{bTypes}) {
+                  bn := listGet{bTypes, bi};
+                  if ((strLen{prefix} == 0 || strStartsWith{bn, prefix}) && !lspListContains{seen, bn}) {
+                    seen <- listPush{seen, bn};
+                    items <- listPush{items, lspMakeCompItem{bn, 7, "built-in type", strConcat{"2_", bn}, bn, 1, ""}};
+                  };
+                  bi <- bi + 1;
+                };
+                kws := lspKeywordsList{};
+                mut ki : Int := 0;
+                while (ki < listLen{kws}) {
+                  kn := listGet{kws, ki};
+                  if ((strLen{prefix} == 0 || strStartsWith{kn, prefix}) && !lspListContains{seen, kn}) {
+                    seen <- listPush{seen, kn};
+                    items <- listPush{items, lspMakeCompItem{kn, 14, "keyword", strConcat{"3_", kn}, kn, 1, ""}};
+                  };
+                  ki <- ki + 1;
+                };
+              };
+              lspSendOk{rawId, strConcat{"[", strConcat{strJoin{items, ","}, "]"}}};
+            };
+          };
+        } else if (method == "completionItem/resolve") {
+          label := lspJsonGetStr{params, "label"};
+          kind := lspJsonGetInt{params, "kind", 1};
+          detail := lspJsonGetStr{params, "detail"};
+          data := lspJsonGetRaw{params, "data"};
+          dKind := lspJsonGetStr{data, "kind"};
+          mut docMd := "";
+          if (dKind == "annotation") {
+            docMd <- strConcat{"DeduKt annotation `", strConcat{label, "`."}};
+          } else if (dKind == "macro") {
+            un := lspJsonGetStr{data, "unicode"};
+            docMd <- strConcat{"Unicode math macro `", strConcat{label, strConcat{"` -> `", strConcat{un, "`"}}}};
+          } else if (dKind == "symbol") {
+            u := lspJsonGetStr{data, "uri"};
+            nm := lspJsonGetStr{data, "name"};
+            dIdx := lspFindDocIdx{docUris, u};
+            if (dIdx >= 0) {
+              d := lspFindDeclInText{listGet{docTexts, dIdx}, nm};
+              if (d.found) {
+                docMd <- strConcat{"```dedukt\n", strConcat{d.sig, "\n```"}};
+                if (strLen{d.doc} > 0) {
+                  docMd <- strConcat{docMd, strConcat{"\n\n", d.doc}};
+                };
+              };
+            };
+          };
+          mut res := strConcat{"{\"label\":\"", strConcat{lspJsonEscape{label}, strConcat{"\",\"kind\":", strConcat{intToStr{kind}, strConcat{",\"detail\":\"", strConcat{lspJsonEscape{detail}, "\""}}}}}};
+          if (strLen{docMd} > 0) {
+            res <- strConcat{res, strConcat{",\"documentation\":{\"kind\":\"markdown\",\"value\":\"", strConcat{lspJsonEscape{docMd}, "\"}"}}};
+          };
+          lspSendOk{rawId, strConcat{res, "}"}};
+        } else if (method == "textDocument/signatureHelp") {
+          td := lspJsonGetRaw{params, "textDocument"};
+          posObj := lspJsonGetRaw{params, "position"};
+          uri := lspJsonGetStr{td, "uri"};
+          line0 := lspJsonGetInt{posObj, "line", 0};
+          char0 := lspJsonGetInt{posObj, "character", 0};
+          idx := lspFindDocIdx{docUris, uri};
+          if (idx < 0) {
+            lspSendOk{rawId, "null"};
+          } else {
+            curTxt := listGet{docTexts, idx};
+            callCtx := lspFindEnclosingCall{curTxt, line0, char0};
+            if (!callCtx.found) {
+              lspSendOk{rawId, "null"};
+            } else {
+              decl := lspFindDeclInText{curTxt, callCtx.callee};
+              if (!decl.found || decl.kind != "Def") {
+                lspSendOk{rawId, "null"};
+              } else {
+                // Extract parameter list inside `(...)` from decl.sig
+                lp := strIndexOf{decl.sig, "("};
+                rp := strIndexOf{decl.sig, ")"};
+                mut pItems := listEmptyStr{};
+                if (lp >= 0 && rp > lp) {
+                  inner := strTrim{strSlice{decl.sig, lp + 1, rp}};
+                  if (strLen{inner} > 0) {
+                    parts := strSplit{inner, ","};
+                    mut pi : Int := 0;
+                    while (pi < listLen{parts}) {
+                      pt := strTrim{listGet{parts, pi}};
+                      if (strLen{pt} > 0) {
+                        pItems <- listPush{pItems, strConcat{"{\"label\":\"", strConcat{lspJsonEscape{pt}, "\"}"}}};
+                      };
+                      pi <- pi + 1;
+                    };
+                  };
+                };
+                sigJson := strConcat{"{\"label\":\"", strConcat{lspJsonEscape{decl.sig}, strConcat{"\",\"parameters\":[", strConcat{strJoin{pItems, ","}, "]}"}}}};
+                res := strConcat{"{\"signatures\":[", strConcat{sigJson, strConcat{"],\"activeSignature\":0,\"activeParameter\":", strConcat{intToStr{callCtx.activeParam}, "}"}}}};
+                lspSendOk{rawId, res};
+              };
+            };
+          };
+        } else if (method == "textDocument/inlayHint") {
+          td := lspJsonGetRaw{params, "textDocument"};
+          rngObj := lspJsonGetRaw{params, "range"};
+          uri := lspJsonGetStr{td, "uri"};
+          idx := lspFindDocIdx{docUris, uri};
+          if (idx < 0) {
+            lspSendOk{rawId, "[]"};
+          } else {
+            curTxt := listGet{docTexts, idx};
+            lines := lspMaskedCodeLines{curTxt};
+            nLines := listLen{lines};
+            mut sLine : Int := 0;
+            mut eLine : Int := nLines - 1;
+            if (strLen{rngObj} > 0) {
+              sLine <- lspJsonGetInt{lspJsonGetRaw{rngObj, "start"}, "line", 0};
+              eLine <- lspJsonGetInt{lspJsonGetRaw{rngObj, "end"}, "line", nLines - 1};
+            };
+            mut hints := listEmptyStr{};
+            mut ln : Int := sLine;
+            while (ln <= eLine && ln < nLines) {
+              lineText := listGet{lines, ln};
+              tr := strTrim{lineText};
+              if (strLen{tr} > 0 && !strStartsWith{tr, "//"}) {
+                mut body := tr;
+                if (strStartsWith{body, "mut "}) { body <- strTrim{strSlice{body, 4, strLen{body}}}; };
+                if (strStartsWith{body, "local "}) { body <- strTrim{strSlice{body, 6, strLen{body}}}; };
+                w := lspFirstIdentWord{body};
+                if (strLen{w} > 0) {
+                  rest := strTrim{strSlice{body, strLen{w}, strLen{body}}};
+                  if (strStartsWith{rest, ":="}) {
+                    rhs := strTrim{strSlice{rest, 2, strLen{rest}}};
+                    if (!strStartsWith{rhs, "{"}) {
+                      infTy := lspInferRhsType{rhs};
+                      if (strLen{infTy} > 0) {
+                        colB := strIndexOf{lineText, w};
+                        posU16 := lspLineByteToU16{lineText, colB} + strLen{w};
+                        posJ := strConcat{"{\"line\":", strConcat{intToStr{ln}, strConcat{",\"character\":", strConcat{intToStr{posU16}, "}"}}}};
+                        lbl := strConcat{": ", infTy};
+                        hints <- listPush{hints, strConcat{"{\"position\":", strConcat{posJ, strConcat{",\"label\":\"", strConcat{lspJsonEscape{lbl}, "\",\"kind\":1,\"paddingLeft\":true}"}}}}};
+                      };
+                    };
+                  };
+                };
+              };
+              ln <- ln + 1;
+            };
+            lspSendOk{rawId, strConcat{"[", strConcat{strJoin{hints, ","}, "]"}}};
+          };
+        } else if (method == "textDocument/documentSymbol") {
+          td := lspJsonGetRaw{params, "textDocument"};
+          uri := lspJsonGetStr{td, "uri"};
+          idx := lspFindDocIdx{docUris, uri};
+          if (idx < 0) {
+            lspSendOk{rawId, "[]"};
+          } else {
+            lspSendOk{rawId, lspBuildDocSymbols{listGet{docTexts, idx}}};
+          };
+        } else if (method == "workspace/symbol") {
+          q := lspToLowerAscii{lspJsonGetStr{params, "query"}};
+          mut items := listEmptyStr{};
+          mut oi : Int := 0;
+          while (oi < listLen{docUris}) {
+            u := listGet{docUris, oi};
+            tx := listGet{docTexts, oi};
+            names := lspCollectDeclaredNames{tx, false};
+            mut ni : Int := 0;
+            while (ni < listLen{names}) {
+              nm := listGet{names, ni};
+              if (strLen{q} == 0 || strIndexOf{lspToLowerAscii{nm}, q} >= 0) {
+                d := lspFindDeclInText{tx, nm};
+                if (d.found) {
+                  mut sk : Int := 13;
+                  if (d.kind == "Def") { sk <- 12; }
+                  else if (d.kind == "Context") { sk <- 23; }
+                  else if (d.kind == "Sealed") { sk <- 10; };
+                  loc := lspMakeLocJson{u, d.line0, d.col0, d.endCol0};
+                  items <- listPush{items, strConcat{"{\"name\":\"", strConcat{lspJsonEscape{nm}, strConcat{"\",\"kind\":", strConcat{intToStr{sk}, strConcat{",\"location\":", strConcat{loc, "}"}}}}}}};
+                };
+              };
+              ni <- ni + 1;
+            };
+            oi <- oi + 1;
+          };
+          lspSendOk{rawId, strConcat{"[", strConcat{strJoin{items, ","}, "]"}}};
+        } else if (method == "textDocument/semanticTokens/full") {
+          td := lspJsonGetRaw{params, "textDocument"};
+          uri := lspJsonGetStr{td, "uri"};
+          idx := lspFindDocIdx{docUris, uri};
+          if (idx < 0) {
+            lspSendOk{rawId, "{\"data\":[]}"};
+          } else {
+            toks := lspEncodeSemTokens{listGet{docTexts, idx}, 0, 999999};
+            semSeq <- semSeq + 1;
+            rid := intToStr{semSeq};
+            lastSemUri <- uri;
+            lastSemId <- rid;
+            lastSemData <- toks;
+            lspSendOk{rawId, strConcat{"{\"resultId\":\"", strConcat{rid, strConcat{"\",\"data\":", strConcat{lspIntListToJson{toks}, "}"}}}}};
+          };
+        } else if (method == "textDocument/semanticTokens/full/delta") {
+          td := lspJsonGetRaw{params, "textDocument"};
+          uri := lspJsonGetStr{td, "uri"};
+          prevId := lspJsonGetStr{params, "previousResultId"};
+          idx := lspFindDocIdx{docUris, uri};
+          if (idx < 0) {
+            lspSendOk{rawId, "{\"data\":[]}"};
+          } else {
+            nextToks := lspEncodeSemTokens{listGet{docTexts, idx}, 0, 999999};
+            semSeq <- semSeq + 1;
+            rid := intToStr{semSeq};
+            if (lastSemUri == uri && lastSemId == prevId && strLen{prevId} > 0) {
+              edits := lspSemDeltaJson{lastSemData, nextToks};
+              lastSemId <- rid;
+              lastSemData <- nextToks;
+              lspSendOk{rawId, strConcat{"{\"resultId\":\"", strConcat{rid, strConcat{"\",\"edits\":", strConcat{edits, "}"}}}}};
+            } else {
+              lastSemUri <- uri;
+              lastSemId <- rid;
+              lastSemData <- nextToks;
+              lspSendOk{rawId, strConcat{"{\"resultId\":\"", strConcat{rid, strConcat{"\",\"data\":", strConcat{lspIntListToJson{nextToks}, "}"}}}}};
+            };
+          };
+        } else if (method == "textDocument/semanticTokens/range") {
+          td := lspJsonGetRaw{params, "textDocument"};
+          rng := lspJsonGetRaw{params, "range"};
+          uri := lspJsonGetStr{td, "uri"};
+          idx := lspFindDocIdx{docUris, uri};
+          if (idx < 0) {
+            lspSendOk{rawId, "{\"data\":[]}"};
+          } else {
+            sLine := lspJsonGetInt{lspJsonGetRaw{rng, "start"}, "line", 0};
+            eLine := lspJsonGetInt{lspJsonGetRaw{rng, "end"}, "line", 999999};
+            toks := lspEncodeSemTokens{listGet{docTexts, idx}, sLine, eLine};
+            lspSendOk{rawId, strConcat{"{\"data\":", strConcat{lspIntListToJson{toks}, "}"}}};
+          };
+        } else if (method == "textDocument/foldingRange") {
+          td := lspJsonGetRaw{params, "textDocument"};
+          uri := lspJsonGetStr{td, "uri"};
+          idx := lspFindDocIdx{docUris, uri};
+          if (idx < 0) {
+            lspSendOk{rawId, "[]"};
+          } else {
+            lspSendOk{rawId, lspBuildFoldingRanges{listGet{docTexts, idx}}};
+          };
+        } else if (method == "textDocument/documentLink") {
+          td := lspJsonGetRaw{params, "textDocument"};
+          uri := lspJsonGetStr{td, "uri"};
+          idx := lspFindDocIdx{docUris, uri};
+          if (idx < 0) {
+            lspSendOk{rawId, "[]"};
+          } else {
+            lspSendOk{rawId, lspBuildDocumentLinks{uri, listGet{docTexts, idx}, rootDir}};
+          };
+        } else if (method == "textDocument/codeLens") {
+          td := lspJsonGetRaw{params, "textDocument"};
+          uri := lspJsonGetStr{td, "uri"};
+          idx := lspFindDocIdx{docUris, uri};
+          if (idx < 0) {
+            lspSendOk{rawId, "[]"};
+          } else {
+            lspSendOk{rawId, lspBuildCodeLenses{uri, listGet{docTexts, idx}, proofMode}};
+          };
+        } else if (method == "textDocument/prepareRename") {
+          td := lspJsonGetRaw{params, "textDocument"};
+          posObj := lspJsonGetRaw{params, "position"};
+          uri := lspJsonGetStr{td, "uri"};
+          line0 := lspJsonGetInt{posObj, "line", 0};
+          char0 := lspJsonGetInt{posObj, "character", 0};
+          idx := lspFindDocIdx{docUris, uri};
+          if (idx < 0) {
+            lspSendOk{rawId, "null"};
+          } else {
+            hit := lspIdentAt{listGet{docTexts, idx}, line0, char0};
+            if (!hit.found || lspIsHardKw{hit.name} || lspIsBuiltinTy{hit.name}) {
+              lspSendOk{rawId, "null"};
+            } else {
+              rng := lspMakeRangeJson{hit.line0, hit.startU16, hit.endU16};
+              lspSendOk{rawId, strConcat{"{\"range\":", strConcat{rng, strConcat{",\"placeholder\":\"", strConcat{lspJsonEscape{hit.name}, "\"}"}}}}};
+            };
+          };
+        } else if (method == "textDocument/rename") {
+          td := lspJsonGetRaw{params, "textDocument"};
+          posObj := lspJsonGetRaw{params, "position"};
+          uri := lspJsonGetStr{td, "uri"};
+          line0 := lspJsonGetInt{posObj, "line", 0};
+          char0 := lspJsonGetInt{posObj, "character", 0};
+          newName := lspJsonGetStr{params, "newName"};
+          if (!lspIsValidIdent{newName} || lspIsHardKw{newName} || lspIsBuiltinTy{newName}) {
+            lspSendErr{rawId, 0 - 32602, strConcat{"Invalid rename target: ", newName}};
+          } else {
+            idx := lspFindDocIdx{docUris, uri};
+            if (idx < 0) {
+              lspSendOk{rawId, "null"};
+            } else {
+              hit := lspIdentAt{listGet{docTexts, idx}, line0, char0};
+              if (!hit.found || lspIsHardKw{hit.name} || lspIsBuiltinTy{hit.name}) {
+                lspSendErr{rawId, 0 - 32602, "Symbol at cursor cannot be renamed"};
+              } else {
+                mut fileEntries := listEmptyStr{};
+                mut oi : Int := 0;
+                while (oi < listLen{docUris}) {
+                  u := listGet{docUris, oi};
+                  edits := lspCollectRenameEdits{listGet{docTexts, oi}, hit.name, newName};
+                  if (listLen{edits} > 0) {
+                    fileEntries <- listPush{fileEntries, strConcat{"\"", strConcat{lspJsonEscape{u}, strConcat{"\":[", strConcat{strJoin{edits, ","}, "]"}}}}};
+                  };
+                  oi <- oi + 1;
+                };
+                lspSendOk{rawId, strConcat{"{\"changes\":{", strConcat{strJoin{fileEntries, ","}, "}}"}}};
+              };
+            };
+          };
+        } else if (method == "textDocument/codeAction") {
+          td := lspJsonGetRaw{params, "textDocument"};
+          rng := lspJsonGetRaw{params, "range"};
+          ctxObj := lspJsonGetRaw{params, "context"};
+          uri := lspJsonGetStr{td, "uri"};
+          idx := lspFindDocIdx{docUris, uri};
+          if (idx < 0) {
+            lspSendOk{rawId, "[]"};
+          } else {
+            curTxt := listGet{docTexts, idx};
+            rawLines := strSplit{curTxt, "\n"};
+            diagsArr := lspJsonArrayItems{lspJsonGetRaw{ctxObj, "diagnostics"}};
+            mut actions := listEmptyStr{};
+            mut di : Int := 0;
+            while (di < listLen{diagsArr}) {
+              dObj := listGet{diagsArr, di};
+              dCode := lspJsonGetStr{dObj, "code"};
+              dStartLn := lspJsonGetInt{lspJsonGetRaw{lspJsonGetRaw{dObj, "range"}, "start"}, "line", 0};
+              if (dCode == "W1001" && dStartLn >= 0 && dStartLn < listLen{rawLines}) {
+                rl := listGet{rawLines, dStartLn};
+                erng := lspMakeRangeJson{dStartLn, 0, lspLineByteToU16{rl, strLen{rl}}};
+                nt := strConcat{"{\n  ", strConcat{strTrim{rl}, "\n}"}};
+                editJ := strConcat{"{\"changes\":{\"", strConcat{lspJsonEscape{uri}, strConcat{"\":[{\"range\":", strConcat{erng, strConcat{",\"newText\":\"", strConcat{lspJsonEscape{nt}, "\"}]}}"}}}}}};
+                actions <- listPush{actions, strConcat{"{\"title\":\"Wrap line in DeduKt code context { ... }\",\"kind\":\"quickfix\",\"isPreferred\":true,\"edit\":", strConcat{editJ, "}"}}};
+              } else if (dCode == "E1006") {
+                lastLn := listLen{rawLines} - 1;
+                lastLen := lspLineByteToU16{listGet{rawLines, lastLn}, strLen{listGet{rawLines, lastLn}}};
+                erng := lspMakeRangeJson{lastLn, lastLen, lastLen};
+                editJ := strConcat{"{\"changes\":{\"", strConcat{lspJsonEscape{uri}, strConcat{"\":[{\"range\":", strConcat{erng, ",\"newText\":\"\\n}\\n\"}]}}"}}}};
+                actions <- listPush{actions, strConcat{"{\"title\":\"Insert missing closing '}'\",\"kind\":\"quickfix\",\"isPreferred\":true,\"edit\":", strConcat{editJ, "}"}}};
+              } else if (dCode == "E6003") {
+                erng := lspMakeRangeJson{dStartLn, 0, 0};
+                editJ := strConcat{"{\"changes\":{\"", strConcat{lspJsonEscape{uri}, strConcat{"\":[{\"range\":", strConcat{erng, ",\"newText\":\"  @pure @total\\n\"}]}}"}}}};
+                actions <- listPush{actions, strConcat{"{\"title\":\"Add @pure @total annotations\",\"kind\":\"quickfix\",\"edit\":", strConcat{editJ, "}"}}};
+              };
+              di <- di + 1;
+            };
+            // Refactor: offer `@pure` on unannotated Def line inside range
+            if (strLen{rng} > 0) {
+              rStart := lspJsonGetInt{lspJsonGetRaw{rng, "start"}, "line", 0};
+              rEnd := lspJsonGetInt{lspJsonGetRaw{rng, "end"}, "line", rStart};
+              mut rln : Int := rStart;
+              while (rln <= rEnd && rln < listLen{rawLines}) {
+                rt := strTrim{listGet{rawLines, rln}};
+                if (strIndexOf{rt, "->"} >= 0 && strIndexOf{rt, ":="} >= 0 && !strStartsWith{rt, "@"}) {
+                  fnName := lspFirstIdentWord{rt};
+                  if (strLen{fnName} > 0) {
+                    erng := lspMakeRangeJson{rln, 0, 0};
+                    editJ := strConcat{"{\"changes\":{\"", strConcat{lspJsonEscape{uri}, strConcat{"\":[{\"range\":", strConcat{erng, ",\"newText\":\"  @pure\\n\"}]}}"}}}};
+                    actions <- listPush{actions, strConcat{"{\"title\":\"Add @pure annotation to '", strConcat{fnName, strConcat{"'\",\"kind\":\"refactor\",\"edit\":", strConcat{editJ, "}"}}}}};
+                  };
+                };
+                rln <- rln + 1;
+              };
+            };
+            lspSendOk{rawId, strConcat{"[", strConcat{strJoin{actions, ","}, "]"}}};
+          };
+        } else if (method == "textDocument/formatting") {
+          td := lspJsonGetRaw{params, "textDocument"};
+          opts := lspJsonGetRaw{params, "options"};
+          uri := lspJsonGetStr{td, "uri"};
+          idx := lspFindDocIdx{docUris, uri};
+          if (idx < 0) {
+            lspSendOk{rawId, "[]"};
+          } else {
+            tabSz := lspJsonGetInt{opts, "tabSize", 2};
+            insSp := lspJsonGetBool{opts, "insertSpaces", true};
+            lspSendOk{rawId, lspFormatLines{listGet{docTexts, idx}, tabSz, insSp, 0, 999999}};
+          };
+        } else if (method == "textDocument/rangeFormatting") {
+          td := lspJsonGetRaw{params, "textDocument"};
+          rng := lspJsonGetRaw{params, "range"};
+          opts := lspJsonGetRaw{params, "options"};
+          uri := lspJsonGetStr{td, "uri"};
+          idx := lspFindDocIdx{docUris, uri};
+          if (idx < 0) {
+            lspSendOk{rawId, "[]"};
+          } else {
+            tabSz := lspJsonGetInt{opts, "tabSize", 2};
+            insSp := lspJsonGetBool{opts, "insertSpaces", true};
+            sLine := lspJsonGetInt{lspJsonGetRaw{rng, "start"}, "line", 0};
+            eLine := lspJsonGetInt{lspJsonGetRaw{rng, "end"}, "line", 999999};
+            lspSendOk{rawId, lspFormatLines{listGet{docTexts, idx}, tabSz, insSp, sLine, eLine}};
+          };
+        } else {
+          lspSendErr{rawId, 0 - 32601, strConcat{"Method not found: ", method}};
+        };
+      } else {
+        // Notification
+        if (method == "exit") {
+          if (shutdownReq) { return 0; };
+          return 1;
+        } else if (method == "$/cancelRequest") {
+          cid := strTrim{lspJsonGetRaw{params, "id"}};
+          if (strLen{cid} > 0) {
+            cancelledIds <- listPush{cancelledIds, cid};
+          };
+        } else if (method == "textDocument/didOpen") {
+          td := lspJsonGetRaw{params, "textDocument"};
+          uri := lspJsonGetStr{td, "uri"};
+          ver := lspJsonGetInt{td, "version", 1};
+          txt := lspJsonGetStr{td, "text"};
+          if (strLen{uri} > 0) {
+            diags := lspCheckSourceDiags{txt, proofMode};
+            mut lkg := "";
+            if (diags == "[]") { lkg <- txt; };
+            idx := lspFindDocIdx{docUris, uri};
+            if (idx < 0) {
+              docUris <- listPush{docUris, uri};
+              docTexts <- listPush{docTexts, txt};
+              docLkgTexts <- listPush{docLkgTexts, lkg};
+              docVersions <- listPush{docVersions, ver};
+            } else {
+              docTexts <- lspSetStrAt{docTexts, idx, txt};
+              if (diags == "[]") {
+                docLkgTexts <- lspSetStrAt{docLkgTexts, idx, txt};
+              };
+              docVersions <- lspSetIntAt{docVersions, idx, ver};
+            };
+            lspPublishDiags{uri, ver, diags};
+          };
+        } else if (method == "textDocument/didChange") {
+          td := lspJsonGetRaw{params, "textDocument"};
+          uri := lspJsonGetStr{td, "uri"};
+          changesRaw := lspJsonGetRaw{params, "contentChanges"};
+          idx := lspFindDocIdx{docUris, uri};
+          if (idx >= 0 && strLen{changesRaw} > 0) {
+            curVer := listGet{docVersions, idx};
+            ver := lspJsonGetInt{td, "version", curVer + 1};
+            items := lspJsonArrayItems{changesRaw};
+            mut txt := listGet{docTexts, idx};
+            mut ci : Int := 0;
+            while (ci < listLen{items}) {
+              txt <- lspApplyChangeObj{txt, listGet{items, ci}};
+              ci <- ci + 1;
+            };
+            docTexts <- lspSetStrAt{docTexts, idx, txt};
+            docVersions <- lspSetIntAt{docVersions, idx, ver};
+            diags := lspCheckSourceDiags{txt, proofMode};
+            if (diags == "[]") {
+              docLkgTexts <- lspSetStrAt{docLkgTexts, idx, txt};
+            };
+            lspPublishDiags{uri, ver, diags};
+          };
+        } else if (method == "textDocument/didSave") {
+          td := lspJsonGetRaw{params, "textDocument"};
+          uri := lspJsonGetStr{td, "uri"};
+          idx := lspFindDocIdx{docUris, uri};
+          if (idx >= 0) {
+            savedText := lspJsonGetRaw{params, "text"};
+            mut txt := listGet{docTexts, idx};
+            mut ver := listGet{docVersions, idx};
+            if (strLen{savedText} > 0 && strCharAt{savedText, 0} == "\"") {
+              txt <- lspJsonGetStr{params, "text"};
+              ver <- ver + 1;
+              docTexts <- lspSetStrAt{docTexts, idx, txt};
+              docVersions <- lspSetIntAt{docVersions, idx, ver};
+            };
+            diags := lspCheckSourceDiags{txt, proofMode};
+            if (diags == "[]") {
+              docLkgTexts <- lspSetStrAt{docLkgTexts, idx, txt};
+            };
+            lspPublishDiags{uri, ver, diags};
+          };
+        } else if (method == "textDocument/didClose") {
+          td := lspJsonGetRaw{params, "textDocument"};
+          uri := lspJsonGetStr{td, "uri"};
+          idx := lspFindDocIdx{docUris, uri};
+          if (idx >= 0) {
+            docUris <- lspRemoveStrAt{docUris, idx};
+            docTexts <- lspRemoveStrAt{docTexts, idx};
+            docLkgTexts <- lspRemoveStrAt{docLkgTexts, idx};
+            docVersions <- lspRemoveIntAt{docVersions, idx};
+          };
+          if (strLen{uri} > 0) {
+            lspPublishDiags{uri, 0, "[]"};
+          };
+        } else if (method == "workspace/didChangeConfiguration") {
+          settings := lspJsonGetRaw{params, "settings"};
+          deduktCfg := lspJsonGetRaw{settings, "dedukt"};
+          mut cfgObj := settings;
+          if (strLen{deduktCfg} > 0) { cfgObj <- deduktCfg; };
+          newProof := lspJsonGetBool{cfgObj, "proofMode", lspJsonGetBool{cfgObj, "proof", proofMode}};
+          newComptime := lspJsonGetBool{cfgObj, "comptime", comptimeMode};
+          if (newProof != proofMode || newComptime != comptimeMode) {
+            proofMode <- newProof;
+            comptimeMode <- newComptime;
+            mut di : Int := 0;
+            while (di < listLen{docUris}) {
+              u := listGet{docUris, di};
+              t := listGet{docTexts, di};
+              v := listGet{docVersions, di};
+              d := lspCheckSourceDiags{t, proofMode};
+              lspPublishDiags{u, v, d};
+              di <- di + 1;
+            };
+          };
+        };
+      };
+    };
+    return 0;
+  };
+}

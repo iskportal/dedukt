@@ -1,0 +1,12 @@
+DeduKt Extended Library — dedukt.audio (16-Bit PCM Audio Synthesis & RIFF/WAVE Export)
+
+{
+  package dedukt.audio;
+
+  audioNew : (sampleRate : Int, numSamples : Int) -> Int := { audioNew{sampleRate, numSamples}; };
+  audioSetSample : (id : Int, idx : Int, val : Int) -> Unit := { audioSetSample{id, idx, val}; };
+  audioGetSample : (id : Int, idx : Int) -> Int := { audioGetSample{id, idx}; };
+  audioGenSine : (id : Int, freqHz : Float64, amp : Float64, startSample : Int, count : Int) -> Unit := { audioGenSine{id, freqHz, amp, startSample, count}; };
+  audioSaveWav : (id : Int, path : String) -> Bool := { audioSaveWav{id, path}; };
+  audioFree : (id : Int) -> Unit := { audioFree{id}; };
+}

@@ -1,0 +1,118 @@
+DeduKt Self-Hosted Native Test Runner (`selfhost.tests`)
+Compiled and executed 100% natively by `build/dkc` with ZERO Node.js dependency!
+
+{
+  package selfhost.tests;
+
+  using dedukt.sys;
+  using dedukt.io;
+  using selfhost.scanner;
+  using selfhost.lexer;
+
+  Point := {
+    x : Int;
+    y : Int;
+  };
+
+  Circle := { r : Int; };
+  Rect := { w : Int; h : Int; };
+  sealed Shape := Circle + Rect;
+
+  @total @decreasing{n}
+  fact : (n : Int) -> Int := {
+    if (n <= 1) { return 1; };
+    return n * fact{n - 1};
+  };
+
+  area : (s : Shape) -> Int := {
+    when (s) {
+      Circle{r} -> r * r * 3;
+      Rect{w, h} -> w * h;
+    };
+  };
+
+  applyTwice : (f : (Int) -> Int, x : Int) -> Int := {
+    f{f{x}};
+  };
+
+  mut passed : Int := 0;
+  mut failed : Int := 0;
+
+  // Test 1: Literate scanner
+  sc := scanDk{"prose\n{\n a := 1;\n}\n"};
+  if (!sc.unclosed && sc.codeBlocks == 1) { passed <- passed + 1; } else { failed <- failed + 1; };
+
+  // Test 2: Lexer tokens & keywords
+  lt := lexDk{"sealed S := A + B; when (x) { _ -> 1; }"};
+  if (listGet{lt, 0} == "KW:sealed" && listGet{lt, 7} == "KW:when") { passed <- passed + 1; } else { failed <- failed + 1; };
+
+  // Test 3: Context struct & field projection
+  pt := Point{6, 7};
+  if (pt.x * pt.y == 42) { passed <- passed + 1; } else { failed <- failed + 1; };
+
+  // Test 4: Sealed sum & `when` destructuring
+  if (area{Circle{4}} + area{Rect{5, 6}} == 78) { passed <- passed + 1; } else { failed <- failed + 1; };
+
+  // Test 5: Capturing closure & bidirectional lambda inference
+  step : Int := 5;
+  if (applyTwice{(v : Int) -> Int := { v + step; }, 10} == 20) { passed <- passed + 1; } else { failed <- failed + 1; };
+
+  // Test 6: Recursive @total factorial
+  if (fact{6} == 720) { passed <- passed + 1; } else { failed <- failed + 1; };
+
+  // Test 7: SIMD vector ops
+  mut va := listEmptyF64{}; va <- listPush{va, 1.0}; va <- listPush{va, 2.0}; va <- listPush{va, 3.0};
+  mut vb := listEmptyF64{}; vb <- listPush{vb, 4.0}; vb <- listPush{vb, 5.0}; vb <- listPush{vb, 6.0};
+  if (simdVecDotF64{va, vb} == 32.0 && simdWidthF64{} >= 1) { passed <- passed + 1; } else { failed <- failed + 1; };
+
+  // Test 8: C11 Atomics + pthreads parallel loop
+  atom := hpcAtomicNew{0};
+  hpcParFor{50, (i : Int) -> Unit := { hpcAtomicAdd{atom, i + 1}; }};
+  if (hpcAtomicLoad{atom} == 1275) { passed <- passed + 1; } else { failed <- failed + 1; };
+
+  // Test 9: Bounded Channel
+  ch := hpcChanNew{4};
+  hpcChanSend{ch, 10};
+  hpcChanSend{ch, 32};
+  cSum := hpcChanRecv{ch} + hpcChanRecv{ch};
+  hpcChanClose{ch};
+  if (cSum == 42) { passed <- passed + 1; } else { failed <- failed + 1; };
+
+  // Test 10: GPU host buffer + 1D kernel dispatch
+  gIn := gpuBufAllocF64{3};
+  gOut := gpuBufAllocF64{3};
+  gpuBufUploadF64{gIn, va};
+  gpuDispatch1dF64{(x : Float64) -> Float64 := { x * x; }, gIn, gOut};
+  gRes := gpuBufDownloadF64{gOut};
+  gpuBufFreeF64{gIn};
+  gpuBufFreeF64{gOut};
+  if (simdVecSumF64{gRes} == 14.0) { passed <- passed + 1; } else { failed <- failed + 1; };
+
+  // Test 11 & 12: Invoke `dkc check --proof` & `dkc pkg` natively if dkc path was passed via argv[0]
+  cli := args{};
+  if (listLen{cli} >= 2) {
+    dkcBin := listGet{cli, 0};
+    tmpDir := "/tmp/dedukt_selfhost_native_runner";
+    mkdirAll{tmpDir};
+    proofFile := pathJoin{tmpDir, "p.dk"};
+    writeFile{proofFile, "{\n @total @decreasing{n}\n f : (n : Int) -> Int := { if (n <= 1) { return 1; }; return n * f{n - 1}; };\n theorem t : (f{5} == 120) := refl;\n}\n"};
+    mut pArgs := listEmptyStr{};
+    pArgs <- listPush{pArgs, "check"};
+    pArgs <- listPush{pArgs, "--proof"};
+    pArgs <- listPush{pArgs, proofFile};
+    pOut := execStdout{dkcBin, pArgs};
+    if (strIndexOf{pOut, "dkc check --proof: ok"} >= 0) { passed <- passed + 1; } else { failed <- failed + 1; };
+
+    mut pkgArgs := listEmptyStr{};
+    pkgArgs <- listPush{pkgArgs, "pkg"};
+    pkgArgs <- listPush{pkgArgs, "init"};
+    pkgArgs <- listPush{pkgArgs, tmpDir};
+    pkgArgs <- listPush{pkgArgs, "native.smoke"};
+    pkgOut := execStdout{dkcBin, pkgArgs};
+    if (strIndexOf{pkgOut, "pkg init:"} >= 0) { passed <- passed + 1; } else { failed <- failed + 1; };
+    removeFile{proofFile};
+    removeFile{pathJoin{tmpDir, "dedukt.deps"}};
+  };
+
+  println{strConcat{"selfhost-tests: ", strConcat{intToStr{passed}, strConcat{" passed, ", strConcat{intToStr{failed}, " failed"}}}}};
+}

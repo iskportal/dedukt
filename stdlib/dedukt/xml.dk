@@ -1,0 +1,9 @@
+DeduKt Extended Library — dedukt.xml (XML Text/Attribute Extraction & Escaping)
+
+{
+  package dedukt.xml;
+
+  xmlGetText : (doc : String, tag : String) -> String := { xmlGetText{doc, tag}; };
+  xmlGetAttr : (doc : String, tag : String, attr : String) -> String := { xmlGetAttr{doc, tag, attr}; };
+  xmlEscape : (s : String) -> String := { xmlEscape{s}; };
+}

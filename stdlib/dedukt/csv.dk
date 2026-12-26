@@ -1,0 +1,8 @@
+DeduKt Data Library — dedukt.csv (RFC 4180 CSV Parser & Formatter)
+
+{
+  package dedukt.csv;
+
+  csvParseLine : (line : String) -> List<String> := { csvParseLine{line}; };
+  csvFormatLine : (fields : List<String>) -> String := { csvFormatLine{fields}; };
+}

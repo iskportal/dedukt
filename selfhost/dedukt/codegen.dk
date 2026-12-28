@@ -780,6 +780,17 @@ DeduKt Self-Hosted Compiler — Recursive-Descent Parser & C11 Code Generator (`
         if (v == "ffiCallF64_1") { return ParseRes{strConcat{"dk_ffi_call_f64_1(", strConcat{argsCode, ")"}}, p, "F64", liftedAcc, curId}; };
         if (v == "ffiCallI64_1") { return ParseRes{strConcat{"dk_ffi_call_i64_1(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId}; };
         if (v == "ffiCallI64_2") { return ParseRes{strConcat{"dk_ffi_call_i64_2(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId}; };
+        if (v == "ffiCallI64_0") { return ParseRes{strConcat{"dk_ffi_call_i64_0(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId}; };
+        if (v == "ffiCallI64_3") { return ParseRes{strConcat{"dk_ffi_call_i64_3(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId}; };
+        if (v == "ffiCallI64_4") { return ParseRes{strConcat{"dk_ffi_call_i64_4(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId}; };
+        if (v == "ffiCallI64_5") { return ParseRes{strConcat{"dk_ffi_call_i64_5(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId}; };
+        if (v == "ffiCallI64_6") { return ParseRes{strConcat{"dk_ffi_call_i64_6(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId}; };
+        if (v == "ffiCallI64_7") { return ParseRes{strConcat{"dk_ffi_call_i64_7(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId}; };
+        if (v == "ptrOfStr") { return ParseRes{strConcat{"dk_ffi_ptr_of_str(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId}; };
+        if (v == "ptrOfListF64") { return ParseRes{strConcat{"dk_ffi_ptr_of_list_f64(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId}; };
+        if (v == "ptrOfListI64") { return ParseRes{strConcat{"dk_ffi_ptr_of_list_i64(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId}; };
+        if (v == "cstrToStr") { return ParseRes{strConcat{"dk_ffi_cstr_to_str(", strConcat{argsCode, ")"}}, p, "STR", liftedAcc, curId}; };
+        if (v == "cstrToStrLen") { return ParseRes{strConcat{"dk_ffi_cstr_to_str_len(", strConcat{argsCode, ")"}}, p, "STR", liftedAcc, curId}; };
         if (v == "ptrAlloc") { return ParseRes{strConcat{"dk_ffi_ptr_alloc(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId}; };
         if (v == "ptrFree") { return ParseRes{strConcat{"dk_ffi_ptr_free(", strConcat{argsCode, ")"}}, p, "UNIT", liftedAcc, curId}; };
         if (v == "ptrReadU8") { return ParseRes{strConcat{"dk_ffi_ptr_read_u8(", strConcat{argsCode, ")"}}, p, "I64", liftedAcc, curId}; };

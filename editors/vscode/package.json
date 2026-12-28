@@ -51,6 +51,11 @@
     ],
     "commands": [
       {
+        "command": "dedukt.openPreview",
+        "title": "DeduKt: Open Literate Markdown Preview",
+        "icon": "$(open-preview)"
+      },
+      {
         "command": "dedukt.restartServer",
         "title": "DeduKt: Restart Language Server"
       },
@@ -63,6 +68,15 @@
         "title": "DeduKt: Show DeduKt-CIC Proof Status"
       }
     ],
+    "menus": {
+      "editor/title": [
+        {
+          "command": "dedukt.openPreview",
+          "when": "editorLangId == dedukt",
+          "group": "navigation"
+        }
+      ]
+    },
     "configuration": {
       "title": "DeduKt",
       "properties": {

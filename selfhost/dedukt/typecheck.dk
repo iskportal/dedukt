@@ -260,7 +260,10 @@ DeduKt Self-Hosted Compiler — Bidirectional Type Checker (`selfhost.typecheck`
         name == "pid" || name == "cpuCount" || name == "monotonicNs" || name == "wallMs" || name == "tcpListen" || name == "tcpLocalPort" ||
         name == "tcpAccept" || name == "tcpConnect" || name == "tcpSend" ||
         name == "udpBind" || name == "udpSendTo" ||
-        name == "dlOpen" || name == "dlSym" || name == "ffiCallI64_1" || name == "ffiCallI64_2" ||
+        name == "dlOpen" || name == "dlSym" || name == "ffiCallI64_0" || name == "ffiCallI64_1" ||
+        name == "ffiCallI64_2" || name == "ffiCallI64_3" || name == "ffiCallI64_4" ||
+        name == "ffiCallI64_5" || name == "ffiCallI64_6" || name == "ffiCallI64_7" ||
+        name == "ptrOfStr" || name == "ptrOfListF64" || name == "ptrOfListI64" ||
         name == "ptrAlloc" || name == "ptrReadU8" || name == "ptrReadI32" || name == "ptrReadI64" ||
         name == "fdOpen" || name == "fdWrite" || name == "fdSeek" || name == "fdIoctl" ||
         name == "guiCreateWindow" || name == "guiPollEvent" || name == "guiLastKey" ||
@@ -272,7 +275,7 @@ DeduKt Self-Hosted Compiler — Bidirectional Type Checker (`selfhost.typecheck`
     if (name == "ffiCallF64_1" || name == "ptrReadF64") { return "F64"; };
     if (name == "fileReadLine" || name == "fileReadChunk" || name == "tempDir" || name == "platformOs" || name == "platformArch" ||
         name == "execPipe" || name == "tcpRecv" || name == "udpRecv" ||
-        name == "dnsResolve" || name == "httpGet" || name == "dlError" ||
+        name == "dnsResolve" || name == "httpGet" || name == "dlError" || name == "cstrToStr" || name == "cstrToStrLen" ||
         name == "fdRead" || name == "guiBackend") { return "STR"; };
     if (name == "sbAppend" || name == "sbAppendInt" || name == "sbClear" || name == "sbFree" ||
         name == "mapStrSet" || name == "mapStrFree" || name == "mapIntSet" || name == "mapIntFree" ||

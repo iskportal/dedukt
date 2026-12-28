@@ -2190,6 +2190,64 @@ static inline int64_t dk_ffi_call_i64_2(int64_t fn_ptr, int64_t a, int64_t b) {
   return fn(a, b);
 }
 
+static inline int64_t dk_ffi_call_i64_0(int64_t fn_ptr) {
+  if (!fn_ptr) return 0;
+  int64_t (*fn)(void) = (int64_t (*)(void))(intptr_t)fn_ptr;
+  return fn();
+}
+
+static inline int64_t dk_ffi_call_i64_3(int64_t fn_ptr, int64_t a, int64_t b, int64_t c) {
+  if (!fn_ptr) return 0;
+  int64_t (*fn)(int64_t, int64_t, int64_t) = (int64_t (*)(int64_t, int64_t, int64_t))(intptr_t)fn_ptr;
+  return fn(a, b, c);
+}
+
+static inline int64_t dk_ffi_call_i64_4(int64_t fn_ptr, int64_t a, int64_t b, int64_t c, int64_t d) {
+  if (!fn_ptr) return 0;
+  int64_t (*fn)(int64_t, int64_t, int64_t, int64_t) = (int64_t (*)(int64_t, int64_t, int64_t, int64_t))(intptr_t)fn_ptr;
+  return fn(a, b, c, d);
+}
+
+static inline int64_t dk_ffi_call_i64_5(int64_t fn_ptr, int64_t a, int64_t b, int64_t c, int64_t d, int64_t e) {
+  if (!fn_ptr) return 0;
+  int64_t (*fn)(int64_t, int64_t, int64_t, int64_t, int64_t) = (int64_t (*)(int64_t, int64_t, int64_t, int64_t, int64_t))(intptr_t)fn_ptr;
+  return fn(a, b, c, d, e);
+}
+
+static inline int64_t dk_ffi_call_i64_6(int64_t fn_ptr, int64_t a, int64_t b, int64_t c, int64_t d, int64_t e, int64_t f) {
+  if (!fn_ptr) return 0;
+  int64_t (*fn)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t) = (int64_t (*)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t))(intptr_t)fn_ptr;
+  return fn(a, b, c, d, e, f);
+}
+
+static inline int64_t dk_ffi_call_i64_7(int64_t fn_ptr, int64_t a, int64_t b, int64_t c, int64_t d, int64_t e, int64_t f, int64_t g) {
+  if (!fn_ptr) return 0;
+  int64_t (*fn)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t) = (int64_t (*)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t))(intptr_t)fn_ptr;
+  return fn(a, b, c, d, e, f, g);
+}
+
+static inline int64_t dk_ffi_ptr_of_str(dk_str_t s) {
+  return (int64_t)(intptr_t)(s.data ? s.data : "");
+}
+
+static inline int64_t dk_ffi_ptr_of_list_f64(dk_list_f64_t xs) {
+  return (int64_t)(intptr_t)xs.data;
+}
+
+static inline int64_t dk_ffi_ptr_of_list_i64(dk_list_i64_t xs) {
+  return (int64_t)(intptr_t)xs.data;
+}
+
+static inline dk_str_t dk_ffi_cstr_to_str(int64_t ptr) {
+  if (!ptr) return dk_str_from_cstr("");
+  return dk_str_from_cstr((const char*)(intptr_t)ptr);
+}
+
+static inline dk_str_t dk_ffi_cstr_to_str_len(int64_t ptr, int64_t len) {
+  if (!ptr || len <= 0) return dk_str_from_cstr("");
+  return dk_str_from_len((const char*)(intptr_t)ptr, (size_t)len);
+}
+
 static inline int64_t dk_ffi_ptr_alloc(int64_t bytes) {
   if (bytes <= 0) return 0;
   void* p = calloc(1, (size_t)bytes);

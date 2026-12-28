@@ -11,8 +11,19 @@ DeduKt Standard Library — dedukt.ffi (Dynamic Libraries, Raw Pointers & Hardwa
   ffiCallF64_1 : (fnPtr : Int, a : Float64) -> Float64 := { ffiCallF64_1{fnPtr, a}; };
   ffiCallI64_1 : (fnPtr : Int, a : Int) -> Int := { ffiCallI64_1{fnPtr, a}; };
   ffiCallI64_2 : (fnPtr : Int, a : Int, b : Int) -> Int := { ffiCallI64_2{fnPtr, a, b}; };
+  ffiCallI64_0 : (fnPtr : Int) -> Int := { ffiCallI64_0{fnPtr}; };
+  ffiCallI64_3 : (fnPtr : Int, a : Int, b : Int, c : Int) -> Int := { ffiCallI64_3{fnPtr, a, b, c}; };
+  ffiCallI64_4 : (fnPtr : Int, a : Int, b : Int, c : Int, d : Int) -> Int := { ffiCallI64_4{fnPtr, a, b, c, d}; };
+  ffiCallI64_5 : (fnPtr : Int, a : Int, b : Int, c : Int, d : Int, e : Int) -> Int := { ffiCallI64_5{fnPtr, a, b, c, d, e}; };
+  ffiCallI64_6 : (fnPtr : Int, a : Int, b : Int, c : Int, d : Int, e : Int, f : Int) -> Int := { ffiCallI64_6{fnPtr, a, b, c, d, e, f}; };
+  ffiCallI64_7 : (fnPtr : Int, a : Int, b : Int, c : Int, d : Int, e : Int, f : Int, g : Int) -> Int := { ffiCallI64_7{fnPtr, a, b, c, d, e, f, g}; };
+  ptrOfStr     : (s : String) -> Int := { ptrOfStr{s}; };
+  ptrOfListF64 : (xs : List<Float64>) -> Int := { ptrOfListF64{xs}; };
+  ptrOfListI64 : (xs : List<Int>) -> Int := { ptrOfListI64{xs}; };
+  cstrToStr    : (ptr : Int) -> String := { cstrToStr{ptr}; };
+  cstrToStrLen : (ptr : Int, len : Int) -> String := { cstrToStrLen{ptr, len}; };
 
-  // Raw Memory & Pointer Access (C structs, DMA/MMIO buffers)
+// Raw Memory & Pointer Access (C structs, DMA/MMIO buffers)
   ptrAlloc : (bytes : Int) -> Int := { ptrAlloc{bytes}; };
   ptrFree : (ptr : Int) -> Unit := { ptrFree{ptr}; };
   ptrReadU8 : (ptr : Int, offset : Int) -> Int := { ptrReadU8{ptr, offset}; };

@@ -10,12 +10,14 @@
   "repository": {
     "code-context": {
       "name": "meta.context.dedukt",
-      "begin": "^(?:(local\\s+)?([A-Za-z_][A-Za-z0-9_]*(?:\\.[A-Za-z_][A-Za-z0-9_]*)*)\\s*(:=)\\s*)?(\\{)",
+      "begin": "^(?:((?:@[A-Za-z_][A-Za-z0-9_]*\\s+)*)(local\\s+)?([A-Za-z_][A-Za-z0-9_]*(?:\\.[A-Za-z_][A-Za-z0-9_]*)*)(?:\\s*<[^>]*>)?(\\s*:(?!\\s*=)\\s*[^`{}\\n]+?)?\\s*(:=)\\s*)?(\\{)",
       "beginCaptures": {
-        "1": { "name": "keyword.modifier.dedukt" },
-        "2": { "name": "entity.name.namespace.dedukt" },
-        "3": { "name": "keyword.operator.definition.dedukt" },
-        "4": { "name": "punctuation.section.context.begin.dedukt" }
+        "1": { "patterns": [{ "include": "#annotations" }] },
+        "2": { "name": "keyword.modifier.dedukt" },
+        "3": { "name": "entity.name.namespace.dedukt" },
+        "4": { "patterns": [{ "include": "#code-elements" }] },
+        "5": { "name": "keyword.operator.definition.dedukt" },
+        "6": { "name": "punctuation.section.context.begin.dedukt" }
       },
       "end": "^(\\})",
       "endCaptures": {
@@ -43,21 +45,23 @@
         { "include": "#code-elements" }
       ]
     },
-    "code-elements": [
-      { "include": "#comments" },
-      { "include": "#strings" },
-      { "include": "#chars" },
-      { "include": "#braced-scripts" },
-      { "include": "#nested-brace-block" },
-      { "include": "#annotations" },
-      { "include": "#numbers" },
-      { "include": "#keywords" },
-      { "include": "#builtin-types" },
-      { "include": "#macro-symbols" },
-      { "include": "#circumfix" },
-      { "include": "#backtick" },
-      { "include": "#operators" }
-    ],
+    "code-elements": {
+      "patterns": [
+        { "include": "#comments" },
+        { "include": "#strings" },
+        { "include": "#chars" },
+        { "include": "#braced-scripts" },
+        { "include": "#nested-brace-block" },
+        { "include": "#annotations" },
+        { "include": "#numbers" },
+        { "include": "#keywords" },
+        { "include": "#builtin-types" },
+        { "include": "#macro-symbols" },
+        { "include": "#circumfix" },
+        { "include": "#backtick" },
+        { "include": "#operators" }
+      ]
+    },
     "comments": {
       "patterns": [
         {
